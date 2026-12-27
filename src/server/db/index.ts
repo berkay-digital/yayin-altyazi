@@ -9,7 +9,7 @@ const migrationsFolder = process.env.DRIZZLE_DIR ?? path.resolve(process.cwd(), 
 
 /** Node, driver and Postgres codes that mean "not reachable yet", such as while the database starts. */
 const NOT_UP =
-  /^(?:ECONNREFUSED|ECONNRESET|ENOENT|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EPIPE|CONNECT_TIMEOUT|CONNECTION_\w+|08\w{3}|57P0[123]|53300)$/
+  /^(?:EADDRNOTAVAIL|ECONNREFUSED|ECONNRESET|ENOENT|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EPIPE|CONNECT_TIMEOUT|CONNECTION_\w+|08\w{3}|57P0[123]|53300)$/
 
 /**
  * Applies the migrations. After a server reboot the app can be up before the database, so connection
@@ -64,7 +64,10 @@ function createPglite() {
   })()
   // Proxy so callers can use `db` synchronously and await `ready` once at startup.
   let inner: unknown
-  void ready.then((d) => (inner = d))
+  ready.then(
+    (d) => (inner = d),
+    () => {}, // reported where the start is awaited
+  )
   const db = new Proxy({} as ReturnType<typeof drizzlePg<typeof schema>>, {
     get(_t, prop) {
       if (!inner) throw new Error("Database not ready yet")

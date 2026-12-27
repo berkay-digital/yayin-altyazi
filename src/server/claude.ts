@@ -101,6 +101,8 @@ class ClaudeRouter {
     const order = ready.length ? ready : [...this.keys].sort((a, b) => a.restingUntil - b.restingUntil).slice(0, 1)
     let last: unknown = null
     for (const key of order) {
+      // A call cut short by our own deadline says nothing about the key, so it must not put it to rest.
+      if (last && Date.now() - now > TOTAL_MS - 1_000) break
       try {
         const response = await callInTime(key).catch(async (error: unknown) => {
           // No other key left to take the line: one more try after a glitch or a short rate limit, if time allows.
