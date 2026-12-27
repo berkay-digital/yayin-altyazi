@@ -31,6 +31,8 @@ type Kind = "dialogue" | "objective"
 
 type Config = { settings: OverlaySettings; entitlement: Entitlement }
 
+const isConfig = (data: Partial<Config>): data is Config => Boolean(data.settings?.obs && data.entitlement)
+
 /**
  * The whole overlay loop: load config, connect to OBS, read subtitles, translate through the server API,
  * report status. `makeSource` lets the demo page swap OBS for a <video>.
@@ -89,15 +91,15 @@ export function useOverlayRuntime(
     const load = async () => {
       try {
         const res = await fetch(`/api/overlay/${token}`, { cache: "no-store" })
-        if (res.status === 404) {
-          setStatus({ kind: "not_found" })
-          return
-        }
-        const data = (await res.json()) as Config
+        if (!res.ok && res.status !== 404) return
+        const data = (await res.json()) as Partial<Config> & { error?: string }
         if (stop) return
+        // Only our own 404 means a dead link; a proxy can answer 404 too while the server restarts.
+        if (data.error === "not_found") return setStatus({ kind: "not_found" })
+        if (!res.ok || !isConfig(data)) return
         setConfig((prev) => (prev && JSON.stringify(prev) === JSON.stringify(data) ? prev : data))
       } catch {
-        // keep last config
+        // unreachable or not JSON: keep the last config
       }
     }
     void load()

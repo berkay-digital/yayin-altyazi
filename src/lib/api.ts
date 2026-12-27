@@ -5,7 +5,7 @@ import { overlaySettingsSchema } from "@/shared/settings"
 async function requireUser() {
   const { auth } = await import("@/server/auth")
   const { dbReady } = await import("@/server/db")
-  await dbReady
+  await dbReady()
   const session = await auth.api.getSession({ headers: getRequestHeaders() as unknown as Headers })
   if (!session) throw new Error("unauthorized")
   return session.user
@@ -29,7 +29,7 @@ export const getAuthConfig = createServerFn({ method: "GET" }).handler(async () 
 export const getMe = createServerFn({ method: "GET" }).handler(async () => {
   const { auth } = await import("@/server/auth")
   const { dbReady } = await import("@/server/db")
-  await dbReady
+  await dbReady()
   const session = await auth.api.getSession({ headers: getRequestHeaders() as unknown as Headers })
   return session ? { id: session.user.id, email: session.user.email, name: session.user.name } : null
 })

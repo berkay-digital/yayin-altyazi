@@ -19,10 +19,24 @@ function ViewerPage() {
   const [showEn, setShowEn] = useState(true)
 
   useEffect(() => {
-    const es = new EventSource(`/api/live/${viewToken}`)
-    es.onopen = () => setConnected(true)
-    es.onerror = () => setConnected(false)
-    es.onmessage = (m) => {
+    let es: EventSource
+    let retry: ReturnType<typeof setTimeout> | undefined
+    let failures = 0
+    const connect = () => {
+      es = new EventSource(`/api/live/${viewToken}`)
+      es.onopen = () => {
+        failures = 0
+        setConnected(true)
+      }
+      es.onerror = () => {
+        setConnected(false)
+        // The browser reconnects a dropped stream by itself, but gives up after an error answer (a restart).
+        if (es.readyState !== EventSource.CLOSED) return
+        retry = setTimeout(connect, Math.min(3_000 * 2 ** failures++, 30_000) * (0.75 + Math.random() / 2))
+      }
+      es.onmessage = onMessage
+    }
+    const onMessage = (m: MessageEvent<string>) => {
       const e = JSON.parse(m.data) as { type: string; en?: string; tr?: string; at: number }
       if (e.type === "line" && e.tr) {
         const l = { en: e.en ?? "", tr: e.tr, at: e.at }
@@ -34,7 +48,11 @@ function ViewerPage() {
         setCurrent(null)
       }
     }
-    return () => es.close()
+    connect()
+    return () => {
+      clearTimeout(retry)
+      es.close()
+    }
   }, [viewToken])
 
   // Keep phone screens awake while watching.

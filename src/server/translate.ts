@@ -2,6 +2,7 @@ import { and, eq, like, notLike, sql } from "drizzle-orm"
 import { db, schema } from "./db"
 import { CLAUDE_MODEL, claudeRouter } from "./claude"
 import { chatTranslate, type ChatTarget, type LineKind } from "./llm"
+import { logFailure } from "./log"
 import { levenshtein } from "@/engine/text"
 import type { GameId } from "@/shared/settings"
 
@@ -43,6 +44,11 @@ export function isContinuation(en: string, prevEn: string | undefined): boolean 
 
 const FUZZY_MIN_CHARS = 15
 const FUZZY_MIN_WORDS = 4
+/**
+ * Trigram similarity below which a cached line is not even looked at. Low enough for short lines with several
+ * split or merged words, which `closeEnough` accepts; Postgres's default of 0.3 only adds slow candidates.
+ */
+const NEAR_SIMILARITY = "0.4"
 const NEGATION = /^(?:not|no|never|nothing|nobody|none|cannot|nope|without|.*n't)$/
 /** Short common words where one letter changes the meaning ("he"/"she", "his"/"her", "can"/"can't"). */
 const MEANINGFUL = new Set(
@@ -78,18 +84,26 @@ async function nearHit(game: GameId, kind: LineKind, norm: string, key: string) 
   if (norm.length < FUZZY_MIN_CHARS || norm.split(" ").length < FUZZY_MIN_WORDS) return null
   const t = schema.translation
   const prefix = kind === "objective" ? `${game}:obj:` : `${game}:`
-  const rows = await db
-    .select({ key: t.key, tr: t.tr })
-    .from(t)
-    .where(
-      and(
-        sql`${t.key} % ${key}`,
-        like(t.key, `${prefix}%`),
-        kind === "dialogue" ? notLike(t.key, `${game}:obj:%`) : undefined,
-      ),
+  const rows = await db.transaction(async (tx) => {
+    // Planned for the actual text, this lookup can look too expensive for the trigram index and read the whole
+    // table; the generic plan always uses the index. Set here and not on the connection, because connection
+    // poolers refuse startup settings they don't know.
+    await tx.execute(
+      sql`select set_config('pg_trgm.similarity_threshold', ${NEAR_SIMILARITY}, true), set_config('plan_cache_mode', 'force_generic_plan', true)`,
     )
-    .orderBy(sql`similarity(${t.key}, ${key}) desc`)
-    .limit(5)
+    return tx
+      .select({ key: t.key, tr: t.tr })
+      .from(t)
+      .where(
+        and(
+          sql`${t.key} % ${key}`,
+          like(t.key, `${prefix}%`),
+          kind === "dialogue" ? notLike(t.key, `${game}:obj:%`) : undefined,
+        ),
+      )
+      .orderBy(sql`similarity(${t.key}, ${key}) desc`)
+      .limit(5)
+  })
   return rows.find((r) => closeEnough(norm, r.key.slice(prefix.length))) ?? null
 }
 
@@ -144,7 +158,10 @@ export function translateLine(opts: {
         bumpHits(key)
         return hit(exact.tr)
       }
-      const near = await nearHit(opts.game, opts.kind, norm, key).catch(() => null)
+      const near = await nearHit(opts.game, opts.kind, norm, key).catch((error: unknown) => {
+        logFailure("[cache] near-miss lookup failed", error)
+        return null
+      })
       if (near) {
         bumpHits(near.key)
         // Remember this spelling too, so the next identical misread is an exact hit.

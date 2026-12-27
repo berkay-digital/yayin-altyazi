@@ -2,6 +2,7 @@ import { and, eq, gte, sql } from "drizzle-orm"
 import { db, schema } from "./db"
 import { getSubscription } from "./billing"
 import { publish } from "./hub"
+import { logFailure } from "./log"
 import { planInfo } from "./plan"
 import { hostedTarget, translateLine, TranslateError, type ChatTarget, type LineKind, type TranslateResult } from "./translate"
 import { similarity } from "@/engine/text"
@@ -268,7 +269,7 @@ export async function handleLine(
       noteLineError(token, en, reason)
       return { status: 502, body: { error: reason } }
     }
-    console.warn("[line] translate failed:", err)
+    logFailure("[line] translate failed", err)
     noteLineError(token, en, "upstream")
     return { status: 502, body: { error: "upstream" } }
   }

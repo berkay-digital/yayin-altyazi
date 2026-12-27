@@ -11,7 +11,7 @@ export const Route = createFileRoute("/api/health")({
       GET: async () => {
         let dbOk = false
         try {
-          await dbReady
+          await dbReady()
           await db.execute(sql`select 1`)
           dbOk = true
         } catch {

@@ -17,6 +17,10 @@ type FailKind = "rate" | "exhausted" | "auth" | "server"
 const REST: Record<FailKind, number> = { rate: 60, exhausted: 30 * 60, auth: 6 * 3600, server: 30 }
 const MAX_RATE_REST = 5 * 60
 const MAX_EXHAUSTED_REST = 6 * 3600
+/** Live subtitles can't wait long: per call, and for one line over both keys. */
+const CALL_MS = 5_000
+const TOTAL_MS = 8_000
+const RETRY_PAUSE_MS = 300
 const EXHAUSTED = /credit balance|billing|spend limit|usage limit|api usage|reached your specified|insufficient/i
 
 function classify(error: unknown): FailKind | null {
@@ -26,7 +30,7 @@ function classify(error: unknown): FailKind | null {
   }
   if (error instanceof Anthropic.APIConnectionError) return "server"
   if (error instanceof Anthropic.APIError && typeof error.status === "number") {
-    if ([500, 502, 503, 504, 529].includes(error.status)) return "server"
+    if (error.status >= 500 || error.status === 408 || error.status === 409) return "server"
     if ([400, 402, 403].includes(error.status) && EXHAUSTED.test(error.message)) return "exhausted"
   }
   return null
@@ -37,6 +41,14 @@ function retryAfter(error: unknown): number | null {
   const value = error.headers?.get?.("retry-after")
   const n = value ? Number(value) : NaN
   return Number.isFinite(n) ? n : null
+}
+
+/** Milliseconds to wait before the same key is worth another try, or null when it isn't. */
+function retryPause(error: unknown): number | null {
+  const kind = classify(error)
+  if (kind === "server") return RETRY_PAUSE_MS
+  const seconds = kind === "rate" ? retryAfter(error) : null
+  return seconds === null ? null : Math.max(RETRY_PAUSE_MS, seconds * 1000)
 }
 
 class Key {
@@ -76,22 +88,33 @@ class ClaudeRouter {
     this.current = keys[0].name
   }
 
-  create(params: Anthropic.MessageCreateParamsNonStreaming, options?: Anthropic.RequestOptions): Promise<Anthropic.Message> {
-    return this.run((client) => client.messages.create(params, options))
+  create(params: Anthropic.MessageCreateParamsNonStreaming, options?: { signal?: AbortSignal }): Promise<Anthropic.Message> {
+    // No SDK retries: they wait out `retry-after` on the same key while the other one could answer.
+    return this.run((client, timeout) => client.messages.create(params, { ...options, timeout, maxRetries: 0 }))
   }
 
-  private async run(call: (client: Anthropic) => Promise<Anthropic.Message>): Promise<Anthropic.Message> {
+  private async run(call: (client: Anthropic, timeout: number) => Promise<Anthropic.Message>): Promise<Anthropic.Message> {
     const now = Date.now()
+    const callInTime = (key: Key) => call(key.client, Math.max(1, Math.min(CALL_MS, now + TOTAL_MS - Date.now())))
     const ready = this.keys.filter((k) => k.ready(now))
     // Every key resting: try the one whose rest ends first rather than fail outright.
     const order = ready.length ? ready : [...this.keys].sort((a, b) => a.restingUntil - b.restingUntil).slice(0, 1)
     let last: unknown = null
     for (const key of order) {
+      // A call cut short by our own deadline says nothing about the key, so it must not put it to rest.
+      if (last && Date.now() - now > TOTAL_MS - 1_000) break
       try {
-        const response = await call(key.client)
+        const response = await callInTime(key).catch(async (error: unknown) => {
+          // No other key left to take the line: one more try after a glitch or a short rate limit, if time allows.
+          const pause = retryPause(error)
+          if (key !== order.at(-1) || pause === null || Date.now() - now + pause > TOTAL_MS - 1_000) throw error
+          await new Promise((resolve) => setTimeout(resolve, pause))
+          return callInTime(key)
+        })
         key.served++
         key.exhaustedStreak = 0
         key.reason = null
+        key.restingUntil = 0
         if (key.name !== this.current) {
           console.warn(`[claude] now serving from the ${key.name} key (was ${this.current})`)
           this.current = key.name
@@ -130,10 +153,9 @@ export function claudeRouter(): ClaudeRouter | null {
   const primary = process.env.ANTHROPIC_API_KEY_PRIMARY?.trim() ?? ""
   const backup = process.env.ANTHROPIC_API_KEY?.trim() ?? ""
   const keys: Key[] = []
-  // Live subtitles can't wait long: the primary gives up after one retry so a used-up primary hands over fast.
-  if (primary) keys.push(new Key("primary", new Anthropic({ apiKey: primary, maxRetries: 1, timeout: 12_000 })))
+  if (primary) keys.push(new Key("primary", new Anthropic({ apiKey: primary })))
   if (backup && backup !== primary) {
-    keys.push(new Key(primary ? "backup" : "primary", new Anthropic({ apiKey: backup, maxRetries: 2, timeout: 12_000 })))
+    keys.push(new Key(primary ? "backup" : "primary", new Anthropic({ apiKey: backup })))
   }
   g.__claudeRouter = keys.length ? new ClaudeRouter(keys) : null
   return g.__claudeRouter
