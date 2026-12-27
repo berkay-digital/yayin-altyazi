@@ -14,7 +14,26 @@ export const Route = createFileRoute("/o/$token")({
   ssr: false,
   head: () => ({ meta: [{ title: "Yayın Altyazı overlay" }, { name: "robots", content: "noindex" }] }),
   component: OverlayPage,
+  errorComponent: OverlayError,
+  // Keeps the error component in the main bundle: as its own chunk it would be fetched at the moment of the
+  // crash, when the server may be away or a deploy has replaced the file.
+  codeSplitGroupings: [["component"]],
 })
+
+const RELOAD_MS = 10_000
+
+/** Nothing may cover the game, so a crash stays invisible on stream and the page starts over by itself. */
+function OverlayError() {
+  useEffect(() => {
+    const t = setInterval(async () => {
+      // Reload only when the page can be served: during an outage OBS would show the proxy's error page.
+      const up = await fetch(location.href, { cache: "no-store" }).then((r) => r.ok, () => false)
+      if (up) location.reload()
+    }, RELOAD_MS)
+    return () => clearInterval(t)
+  }, [])
+  return <div className="overlay-root" />
+}
 
 /** The OBS browser source. Transparent, shows only the Turkish line plus short-lived problems. */
 function OverlayPage() {

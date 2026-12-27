@@ -1,3 +1,5 @@
+import { plain } from "./respond"
+
 /**
  * In-memory sliding-window limits (one app instance). Keys are like `line:<token>`.
  * Limits are set well above what a real overlay sends, so they only stop scripts and leaked links.
@@ -57,4 +59,4 @@ export function clientIp(headers: Headers): string {
   return "unknown"
 }
 
-export const tooMany =() => Response.json({ error: "rate_limited" }, { status: 429, headers: { "retry-after": "30" } })
+export const tooMany = () => plain(429, "rate_limited", 30)

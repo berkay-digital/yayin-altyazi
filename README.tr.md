@@ -167,7 +167,12 @@ Canlı ortam için:
 - Kendi hesabını açtıktan sonra `SIGNUP=closed` yap. Her hesap senin API anahtarını harcayabilir.
 - Cloudflare arkasındaysan `CLIENT_IP_HEADER=cf-connecting-ip` ayarla, böylece istek sınırları gerçek istemci adresini görür.
 
-`/api/health`, veritabanı cevap veriyor ve çeviri servisi hazırsa 200 döner.
+Sağlık kontrolleri:
+
+- `/api/up`, uygulama cevap verdiği sürece 200 döner. Container health check için bunu kullan: veritabanı ya da model kesintisi uygulamayı yeniden başlatmaz.
+- `/api/health`, veritabanı cevap veriyor ve çeviri servisi hazırsa 200 döner. İzleme için bunu kullan.
+
+Uygulama Postgres'ten önce açılabilir. Bağlanmayı denemeye devam eder; veritabanı gelene kadar API 503 döner.
 
 > [!NOTE]
 > Normal Chrome, bir sitenin `127.0.0.1` adresine erişmesinden önce izin ister. Panel OBS'i göremiyorsa site için yerel ağ erişimine izin ver ya da paneli OBS'te özel dock olarak aç.
@@ -247,6 +252,7 @@ drizzle/           SQL migration'ları, açılışta uygulanır
 - tanıtım sayfası, kayıt, giriş ve çıkış
 - paneldeki kurulum adımları, stil kaydetme ve overlay adreslerini yenileme
 - satır API'si, çeviri hafızası ve erken okumalar
+- kesintiler: overlay'de başarısız ayar sorguları ve çökme, veritabanı olmadan açılış, istek sınırına takılan Claude anahtarı
 - altyazının bütün yolu: overlay [`tests/fixtures/subtitles.webm`](tests/fixtures) videosunu (uydurma İngilizce satırlar) tarayıcıda OCR ile okur, Türkçe satır overlay'de, telefon ekranında ve canlı durumda görünür
 
 ```sh

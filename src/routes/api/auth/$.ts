@@ -1,11 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router"
 import { auth } from "@/server/auth"
-import { dbReady } from "@/server/db"
+import { withDb } from "@/server/respond"
 
-async function handle({ request }: { request: Request }) {
-  await dbReady
-  return auth.handler(request)
-}
+const handle = ({ request }: { request: Request }) => withDb(() => auth.handler(request))
 
 export const Route = createFileRoute("/api/auth/$")({
   server: { handlers: { GET: handle, POST: handle } },

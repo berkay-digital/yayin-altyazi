@@ -106,7 +106,7 @@ for (const d of done.values()) if (d.tr) trById.set(d.id, d.tr)
 const useDb = !DRY || Boolean(process.env.DATABASE_URL)
 const cached = new Set<string>()
 if (useDb) {
-  await dbReady
+  await dbReady(60_000)
   const rows = await db
     .select({ key: schema.translation.key, tr: schema.translation.tr })
     .from(schema.translation)

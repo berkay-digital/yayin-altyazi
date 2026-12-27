@@ -13,6 +13,7 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as GirisRouteImport } from './routes/giris'
 import { Route as PanelRouteImport } from './routes/panel'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
+import { Route as ApiUpRouteImport } from './routes/api/up'
 import { Route as DevEngineRouteImport } from './routes/dev/engine'
 import { Route as OTokenRouteImport } from './routes/o.$token'
 import { Route as VViewTokenRouteImport } from './routes/v.$viewToken'
@@ -42,6 +43,11 @@ const PanelRoute = PanelRouteImport.update({
 const ApiHealthRoute = ApiHealthRouteImport.update({
   id: '/api/health',
   path: '/api/health',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiUpRoute = ApiUpRouteImport.update({
+  id: '/api/up',
+  path: '/api/up',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DevEngineRoute = DevEngineRouteImport.update({
@@ -100,6 +106,7 @@ export interface FileRoutesByFullPath {
   '/giris': typeof GirisRoute
   '/panel': typeof PanelRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/up': typeof ApiUpRoute
   '/dev/engine': typeof DevEngineRoute
   '/o/$token': typeof OTokenRoute
   '/v/$viewToken': typeof VViewTokenRoute
@@ -116,6 +123,7 @@ export interface FileRoutesByTo {
   '/giris': typeof GirisRoute
   '/panel': typeof PanelRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/up': typeof ApiUpRoute
   '/dev/engine': typeof DevEngineRoute
   '/o/$token': typeof OTokenRoute
   '/v/$viewToken': typeof VViewTokenRoute
@@ -133,6 +141,7 @@ export interface FileRoutesById {
   '/giris': typeof GirisRoute
   '/panel': typeof PanelRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/up': typeof ApiUpRoute
   '/dev/engine': typeof DevEngineRoute
   '/o/$token': typeof OTokenRoute
   '/v/$viewToken': typeof VViewTokenRoute
@@ -151,6 +160,7 @@ export interface FileRouteTypes {
     | '/giris'
     | '/panel'
     | '/api/health'
+    | '/api/up'
     | '/dev/engine'
     | '/o/$token'
     | '/v/$viewToken'
@@ -167,6 +177,7 @@ export interface FileRouteTypes {
     | '/giris'
     | '/panel'
     | '/api/health'
+    | '/api/up'
     | '/dev/engine'
     | '/o/$token'
     | '/v/$viewToken'
@@ -183,6 +194,7 @@ export interface FileRouteTypes {
     | '/giris'
     | '/panel'
     | '/api/health'
+    | '/api/up'
     | '/dev/engine'
     | '/o/$token'
     | '/v/$viewToken'
@@ -200,6 +212,7 @@ export interface RootRouteChildren {
   GirisRoute: typeof GirisRoute
   PanelRoute: typeof PanelRoute
   ApiHealthRoute: typeof ApiHealthRoute
+  ApiUpRoute: typeof ApiUpRoute
   DevEngineRoute: typeof DevEngineRoute
   OTokenRoute: typeof OTokenRoute
   VViewTokenRoute: typeof VViewTokenRoute
@@ -240,6 +253,13 @@ declare module '@tanstack/react-router' {
       path: '/api/health'
       fullPath: '/api/health'
       preLoaderRoute: typeof ApiHealthRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/up': {
+      id: '/api/up'
+      path: '/api/up'
+      fullPath: '/api/up'
+      preLoaderRoute: typeof ApiUpRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/dev/engine': {
@@ -320,6 +340,7 @@ const rootRouteChildren: RootRouteChildren = {
   GirisRoute: GirisRoute,
   PanelRoute: PanelRoute,
   ApiHealthRoute: ApiHealthRoute,
+  ApiUpRoute: ApiUpRoute,
   DevEngineRoute: DevEngineRoute,
   OTokenRoute: OTokenRoute,
   VViewTokenRoute: VViewTokenRoute,

@@ -2,16 +2,46 @@ import path from "node:path"
 import { drizzle as drizzlePg } from "drizzle-orm/postgres-js"
 import { migrate as migratePg } from "drizzle-orm/postgres-js/migrator"
 import postgres from "postgres"
+import { databaseErrorCode, logFailure } from "../log"
 import * as schema from "./schema"
 
 const migrationsFolder = process.env.DRIZZLE_DIR ?? path.resolve(process.cwd(), "drizzle")
 
+/** Node, driver and Postgres codes that mean "not reachable yet", such as while the database starts. */
+const NOT_UP =
+  /^(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EPIPE|CONNECT_TIMEOUT|CONNECTION_\w+|08\w{3}|57P0[123]|53300)$/
+
+/**
+ * Applies the migrations. After a server reboot the app can be up before the database, so connection
+ * errors are tried again until it answers. Any other error (a broken migration) fails at once.
+ */
+async function migrateWhenUp(migrate: () => Promise<void>) {
+  const started = Date.now()
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await migrate()
+      if (attempt) console.log(`[db] ready after ${Math.round((Date.now() - started) / 1000)} s`)
+      return
+    } catch (error) {
+      const code = databaseErrorCode(error)
+      if (!code || !NOT_UP.test(code)) throw error
+      if (attempt % 12 === 0) console.warn(`[db] not reachable (${code}), trying again`)
+      await new Promise((resolve) => setTimeout(resolve, Math.min(500 * 2 ** attempt, 5_000)))
+    }
+  }
+}
+
 function createDb() {
   const url = process.env.DATABASE_URL
   if (url) {
-    const client = postgres(url, { max: 10 })
+    const client = postgres(url, {
+      max: 10,
+      connect_timeout: 5,
+      // Seconds between reconnects. The default grows to 20 s, which would outlast a short database restart.
+      backoff: (retries) => Math.min(0.1 * 2 ** retries, 2),
+    })
     const db = drizzlePg(client, { schema })
-    return { db, ready: migratePg(db, { migrationsFolder }) }
+    return { db, ready: migrateWhenUp(() => migratePg(db, { migrationsFolder })) }
   }
   // Local development: in-process Postgres (PGlite) stored on disk.
   return createPglite()
@@ -46,9 +76,43 @@ function createPglite() {
 
 type Db = ReturnType<typeof drizzlePg<typeof schema>>
 
-const g = globalThis as unknown as { __db?: { db: Db; ready: Promise<unknown> } }
-g.__db ??= createDb() as { db: Db; ready: Promise<unknown> }
+type State = { db: Db; ready: Promise<unknown>; status: "starting" | "ready" | "failed" }
 
-export const db = g.__db.db
-export const dbReady = g.__db.ready
+function open(): State {
+  const state = { ...createDb(), status: "starting" } as State
+  state.ready.then(
+    () => (state.status = "ready"),
+    (error: unknown) => {
+      state.status = "failed"
+      logFailure("[db] start failed", error)
+    },
+  )
+  return state
+}
+
+const g = globalThis as unknown as { __db?: State }
+const state = (g.__db ??= open())
+
+export const db = state.db
+
+export class DatabaseNotReady extends Error {}
+
+/** Resolves once the migrations are applied. Throws DatabaseNotReady after `maxWaitMs`, or when they failed for good. */
+export async function dbReady(maxWaitMs = 5_000): Promise<void> {
+  if (state.status === "ready") return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new DatabaseNotReady("database not ready")), maxWaitMs)
+  })
+  try {
+    await Promise.race([state.ready, late])
+  } catch {
+    throw new DatabaseNotReady("database not ready")
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** The start failed in a way that waiting won't fix, so only a new container (or a rollback) can. */
+export const dbStartFailed = () => state.status === "failed"
 export { schema }
