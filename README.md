@@ -169,7 +169,7 @@ For production:
 
 Health checks:
 
-- `/api/up` returns 200 while the process answers. Use it for the container health check: an outage of the database or the model then doesn't restart the app.
+- `/api/up` returns 200 while the process answers, and 503 only when the start failed for good (a broken migration, a wrong database password). Use it for the container health check: an outage of the database or the model then doesn't restart the app. The image has no `curl`, so check with `node -e "fetch('http://127.0.0.1:3000/api/up').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"`.
 - `/api/health` returns 200 when the database answers and the translation backend is ready. Use it for monitoring.
 
 The app can start before Postgres. It keeps trying to connect, and API routes answer 503 until the database is there.

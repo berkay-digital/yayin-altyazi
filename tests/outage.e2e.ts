@@ -59,6 +59,18 @@ test("a crash in the overlay stays invisible and the page starts over", async ({
   await expect(screen.getByText(/· OBS bağlantısı kurulamadı/)).toBeVisible({ timeout: 45_000 })
 })
 
+test("the phone view connects again after an error answer", async ({ newAccount, links, app, screen, browser }) => {
+  test.setTimeout(60_000)
+  void newAccount
+  let calls = 0
+  await browser.route(new RegExp(`/api/live/${links.viewToken}$`), (route) =>
+    calls++ ? route.continue() : route.fulfill({ status: 503, contentType: "text/plain", body: "unavailable" }),
+  )
+  await app.open(`/v/${links.viewToken}`)
+  await expect(screen.getByText(/· canlı$/)).toBeVisible({ timeout: 30_000 })
+  expect(calls).toBe(2)
+})
+
 test("the app starts and answers while its database is away", async ({ request }) => {
   test.setTimeout(60_000)
   // Two ports nothing listens on: one for the app, one for the missing database.
@@ -95,30 +107,72 @@ test("the app starts and answers while its database is away", async ({ request }
   }
 })
 
-test("the second Claude key answers at once when the first is rate limited", async () => {
-  const keys: string[] = []
-  const claude = createServer((req, res) => {
-    const primary = req.headers.authorization?.includes("first") || req.headers["x-api-key"] === "first"
-    keys.push(primary ? "first" : "second")
+/** Runs `check` with the Claude keys pointed at a local server. `reply` gets the key and how often it was used. */
+async function withClaude(
+  keys: { primary?: string; key: string },
+  reply: (key: string, call: number) => { status: number; retryAfter?: number },
+  check: (used: string[]) => Promise<void>,
+) {
+  const used: string[] = []
+  const server = createServer((req, res) => {
+    const key = (req.headers.authorization ?? "").replace("Bearer ", "") || String(req.headers["x-api-key"])
+    used.push(key)
     req.resume()
-    const reply = primary
-      ? { type: "error", error: { type: "rate_limit_error", message: "slow down" } }
-      : { id: "msg", type: "message", role: "assistant", model: "mock", content: [{ type: "text", text: "Tamam" }], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }
-    res.writeHead(primary ? 429 : 200, { "content-type": "application/json", ...(primary ? { "retry-after": "30" } : {}) })
-    res.end(JSON.stringify(reply))
+    const { status, retryAfter } = reply(key, used.filter((k) => k === key).length)
+    res.writeHead(status, { "content-type": "application/json", ...(retryAfter ? { "retry-after": String(retryAfter) } : {}) })
+    res.end(
+      JSON.stringify(
+        status === 200
+          ? { id: "msg", type: "message", role: "assistant", model: "mock", content: [{ type: "text", text: "Tamam" }], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }
+          : { type: "error", error: { type: "error", message: "not now" } },
+      ),
+    )
   })
-  const port = await listen(claude)
-  const names = ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY_PRIMARY", "ANTHROPIC_API_KEY"] as const
-  const before = names.map((name) => process.env[name])
-  Object.assign(process.env, { ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, ANTHROPIC_API_KEY_PRIMARY: "first", ANTHROPIC_API_KEY: "second" })
+  const env = { ANTHROPIC_BASE_URL: `http://127.0.0.1:${await listen(server)}`, ANTHROPIC_API_KEY_PRIMARY: keys.primary ?? "", ANTHROPIC_API_KEY: keys.key }
+  const before = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]))
+  const shared = globalThis as { __claudeRouter?: unknown }
+  Object.assign(process.env, env)
+  delete shared.__claudeRouter
   try {
-    const started = Date.now()
-    const reply = await claudeRouter()!.create({ model: "mock", max_tokens: 10, messages: [{ role: "user", content: "Okay" }] })
-    expect(reply.content[0]).toMatchObject({ text: "Tamam" })
-    expect(keys).toEqual(["first", "second"])
-    expect(Date.now() - started).toBeLessThan(5_000)
+    await check(used)
   } finally {
-    names.forEach((name, i) => (before[i] === undefined ? delete process.env[name] : (process.env[name] = before[i])))
-    claude.close()
+    for (const [name, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+    delete shared.__claudeRouter
+    server.close()
   }
+}
+
+const ask = () => claudeRouter()!.create({ model: "mock", max_tokens: 10, messages: [{ role: "user", content: "Okay" }] })
+
+test("the second Claude key answers at once when the first is rate limited", async () => {
+  await withClaude({ primary: "first", key: "second" }, (key) => (key === "first" ? { status: 429, retryAfter: 30 } : { status: 200 }), async (used) => {
+    const started = Date.now()
+    expect((await ask()).content[0]).toMatchObject({ text: "Tamam" })
+    expect(used).toEqual(["first", "second"])
+    expect(Date.now() - started).toBeLessThan(5_000)
+  })
+})
+
+test("a proxy error on the first Claude key also moves to the second", async () => {
+  await withClaude({ primary: "first", key: "second" }, (key) => ({ status: key === "first" ? 522 : 200 }), async (used) => {
+    await ask()
+    expect(used).toEqual(["first", "second"])
+  })
+})
+
+test("a single Claude key waits out a short rate limit, but not a long one", async () => {
+  await withClaude({ key: "only" }, (_key, call) => (call === 1 ? { status: 429, retryAfter: 1 } : { status: 200 }), async (used) => {
+    expect((await ask()).content[0]).toMatchObject({ text: "Tamam" })
+    expect(used).toHaveLength(2)
+  })
+  await withClaude({ key: "only" }, (_key, call) => (call === 1 ? { status: 429, retryAfter: 30 } : { status: 200 }), async (used) => {
+    expect(await ask().then(() => "answered", () => "failed")).toBe("failed")
+    expect(used).toHaveLength(1)
+    // The next line works again, so the key no longer counts as resting.
+    await ask()
+    expect(claudeRouter()!.status()[0]).toMatchObject({ ready: true })
+  })
 })

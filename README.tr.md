@@ -169,7 +169,7 @@ Canlı ortam için:
 
 Sağlık kontrolleri:
 
-- `/api/up`, uygulama cevap verdiği sürece 200 döner. Container health check için bunu kullan: veritabanı ya da model kesintisi uygulamayı yeniden başlatmaz.
+- `/api/up`, uygulama cevap verdiği sürece 200 döner; yalnızca açılış kalıcı olarak başarısız olduysa (bozuk migration, yanlış veritabanı şifresi) 503 döner. Container health check için bunu kullan: veritabanı ya da model kesintisi uygulamayı yeniden başlatmaz. İmajda `curl` yok, kontrolü şöyle yap: `node -e "fetch('http://127.0.0.1:3000/api/up').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"`.
 - `/api/health`, veritabanı cevap veriyor ve çeviri servisi hazırsa 200 döner. İzleme için bunu kullan.
 
 Uygulama Postgres'ten önce açılabilir. Bağlanmayı denemeye devam eder; veritabanı gelene kadar API 503 döner.

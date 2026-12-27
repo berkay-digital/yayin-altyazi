@@ -2,6 +2,7 @@ import { and, eq, like, notLike, sql } from "drizzle-orm"
 import { db, schema } from "./db"
 import { CLAUDE_MODEL, claudeRouter } from "./claude"
 import { chatTranslate, type ChatTarget, type LineKind } from "./llm"
+import { logFailure } from "./log"
 import { levenshtein } from "@/engine/text"
 import type { GameId } from "@/shared/settings"
 
@@ -157,7 +158,10 @@ export function translateLine(opts: {
         bumpHits(key)
         return hit(exact.tr)
       }
-      const near = await nearHit(opts.game, opts.kind, norm, key).catch(() => null)
+      const near = await nearHit(opts.game, opts.kind, norm, key).catch((error: unknown) => {
+        logFailure("[cache] near-miss lookup failed", error)
+        return null
+      })
       if (near) {
         bumpHits(near.key)
         // Remember this spelling too, so the next identical misread is an exact hit.

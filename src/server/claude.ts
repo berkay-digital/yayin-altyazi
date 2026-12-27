@@ -30,7 +30,7 @@ function classify(error: unknown): FailKind | null {
   }
   if (error instanceof Anthropic.APIConnectionError) return "server"
   if (error instanceof Anthropic.APIError && typeof error.status === "number") {
-    if ([500, 502, 503, 504, 529].includes(error.status)) return "server"
+    if (error.status >= 500 || error.status === 408 || error.status === 409) return "server"
     if ([400, 402, 403].includes(error.status) && EXHAUSTED.test(error.message)) return "exhausted"
   }
   return null
@@ -41,6 +41,14 @@ function retryAfter(error: unknown): number | null {
   const value = error.headers?.get?.("retry-after")
   const n = value ? Number(value) : NaN
   return Number.isFinite(n) ? n : null
+}
+
+/** Milliseconds to wait before the same key is worth another try, or null when it isn't. */
+function retryPause(error: unknown): number | null {
+  const kind = classify(error)
+  if (kind === "server") return RETRY_PAUSE_MS
+  const seconds = kind === "rate" ? retryAfter(error) : null
+  return seconds === null ? null : Math.max(RETRY_PAUSE_MS, seconds * 1000)
 }
 
 class Key {
@@ -95,14 +103,16 @@ class ClaudeRouter {
     for (const key of order) {
       try {
         const response = await callInTime(key).catch(async (error: unknown) => {
-          // No other key left to take the line: one more try, but only for a glitch on Anthropic's side.
-          if (key !== order.at(-1) || classify(error) !== "server" || Date.now() - now > TOTAL_MS - 1_000) throw error
-          await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS))
+          // No other key left to take the line: one more try after a glitch or a short rate limit, if time allows.
+          const pause = retryPause(error)
+          if (key !== order.at(-1) || pause === null || Date.now() - now + pause > TOTAL_MS - 1_000) throw error
+          await new Promise((resolve) => setTimeout(resolve, pause))
           return callInTime(key)
         })
         key.served++
         key.exhaustedStreak = 0
         key.reason = null
+        key.restingUntil = 0
         if (key.name !== this.current) {
           console.warn(`[claude] now serving from the ${key.name} key (was ${this.current})`)
           this.current = key.name

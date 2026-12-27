@@ -9,7 +9,7 @@ const migrationsFolder = process.env.DRIZZLE_DIR ?? path.resolve(process.cwd(), 
 
 /** Node, driver and Postgres codes that mean "not reachable yet", such as while the database starts. */
 const NOT_UP =
-  /^(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EPIPE|CONNECT_TIMEOUT|CONNECTION_\w+|08\w{3}|57P0[123]|53300)$/
+  /^(?:ECONNREFUSED|ECONNRESET|ENOENT|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EPIPE|CONNECT_TIMEOUT|CONNECTION_\w+|08\w{3}|57P0[123]|53300)$/
 
 /**
  * Applies the migrations. After a server reboot the app can be up before the database, so connection
