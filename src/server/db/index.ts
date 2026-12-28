@@ -1,9 +1,8 @@
 import path from "node:path"
-import { PgPreparedQuery } from "drizzle-orm/pg-core"
 import { drizzle as drizzlePg } from "drizzle-orm/postgres-js"
 import { migrate as migratePg } from "drizzle-orm/postgres-js/migrator"
 import postgres from "postgres"
-import { databaseErrorCode, logFailure, withoutValues } from "../log"
+import { cleanQueryErrors, databaseErrorCode, logFailure } from "../log"
 import * as schema from "./schema"
 
 const migrationsFolder = process.env.DRIZZLE_DIR ?? path.resolve(process.cwd(), "drizzle")
@@ -39,24 +38,6 @@ async function migrateOnce(url: string) {
     await migratePg(drizzlePg(client), { migrationsFolder })
   } finally {
     void client.end({ timeout: 5 }).catch(() => {})
-  }
-}
-
-/**
- * Drizzle writes a failed query's values into the error's message, and libraries print that message (Better Auth
- * does). Every query of every driver goes through this method, so its errors are cleaned here, before anyone sees them.
- */
-function cleanQueryErrors() {
-  type Run = (sql: string, params: unknown[], query: () => Promise<unknown>) => Promise<unknown>
-  const prototype = PgPreparedQuery.prototype as unknown as { queryWithCache: Run }
-  const run = prototype.queryWithCache
-  if (typeof run !== "function") throw new Error("Drizzle no longer has queryWithCache, so query errors would show their values")
-  prototype.queryWithCache = async function (...args) {
-    try {
-      return await run.apply(this, args)
-    } catch (error) {
-      throw withoutValues(error)
-    }
   }
 }
 

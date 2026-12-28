@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk"
 import { claudeRouter } from "./claude"
 import { GENERIC_CONTEXT, GTA6_CONTEXT } from "./glossary/gta6"
+import { reasonIn } from "./log"
 import type { GameId } from "@/shared/settings"
 
 /** The Claude keys, or an OpenAI-compatible endpoint used when no Claude key is set (AI_BASE_URL). */
@@ -109,7 +110,8 @@ export async function chatTranslate(
   })
   if (!res.ok) {
     const body = await res.text().catch(() => "")
-    throw new TranslateError(res.status, body.slice(0, 300))
+    // Some servers repeat the request, subtitle line included, in their error.
+    throw new TranslateError(res.status, reasonIn(body).slice(0, 300))
   }
   const data = (await res.json()) as {
     choices?: { message?: { content?: string } }[]
