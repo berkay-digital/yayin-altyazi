@@ -5,7 +5,7 @@ import { PGlite } from "@electric-sql/pglite"
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm"
 import { expect } from "e2e"
 import { claudeRouter } from "../src/server/claude.ts"
-import { test } from "./support/fixtures.ts"
+import { PASSWORD, test } from "./support/fixtures.ts"
 
 /** What happens when something the app depends on is away: the server, its database or a Claude key. */
 
@@ -74,13 +74,14 @@ test("the phone view connects again after an error answer", async ({ newAccount,
 })
 
 /** Starts the built app a second time, on a free port and with the given database, for as long as `check` runs. */
-async function withApp(databaseUrl: string, check: (base: string) => Promise<void>) {
+async function withApp(databaseUrl: string, check: (base: string, output: () => string) => Promise<void>) {
   const probe = createTcpServer()
   const port = await listen(probe)
   await new Promise((resolve) => probe.close(resolve))
   const base = `http://127.0.0.1:${port}`
+  let output = ""
   const server = spawn(process.execPath, [".output/server/index.mjs"], {
-    stdio: "ignore",
+    stdio: ["ignore", "pipe", "pipe"],
     env: {
       PATH: process.env.PATH,
       NODE_ENV: "production",
@@ -95,9 +96,10 @@ async function withApp(databaseUrl: string, check: (base: string) => Promise<voi
       AI_MODEL: "mock",
     },
   })
+  for (const stream of [server.stdout, server.stderr]) stream.on("data", (chunk) => (output += chunk))
   try {
     await until("the app", () => fetch(`${base}/api/up`).then((r) => r.ok, () => false))
-    await check(base)
+    await check(base, () => output)
   } finally {
     server.kill("SIGKILL")
   }
@@ -127,9 +129,8 @@ test("the app starts and answers while its database is away", async ({ request }
   })
 })
 
-test("a database that goes silent doesn't hold requests, and the app recovers by itself", async () => {
-  test.setTimeout(90_000)
-  // The embedded database behind a socket. Silent means that connections stay open but get no answer.
+/** The embedded database behind a socket. Silent means that connections stay open but get no answer. */
+async function withDatabase(check: (url: string, pg: PGlite, silence: (on: boolean) => void) => Promise<void>) {
   const pg = await PGlite.create({ extensions: { pg_trgm } })
   let silent = false
   const sockets = new Set<Socket>()
@@ -147,28 +148,78 @@ test("a database that goes silent doesn't hold requests, and the app recovers by
       }
     })
   })
-  const dbPort = await listen(server)
+  const port = await listen(server)
   try {
     // All connections share one session here, so named prepared statements would clash.
-    await withApp(`postgres://postgres:postgres@127.0.0.1:${dbPort}/postgres?prepare=false`, async (base) => {
-      const healthy = () => fetch(`${base}/api/health`).then((r) => r.ok)
-      await until("the database", healthy)
-      expect((await fetch(`${base}/api/overlay/some-token`)).status).toBe(404)
-
-      silent = true
-      const started = Date.now()
-      await expectNoDatabase(base)
-      expect(Date.now() - started).toBeLessThan(12_000)
-
-      silent = false
-      await until("the database to be back", healthy)
-      expect((await fetch(`${base}/api/overlay/some-token`)).status).toBe(404)
-    })
+    await check(`postgres://postgres:postgres@127.0.0.1:${port}/postgres?prepare=false`, pg, (on) => (silent = on))
   } finally {
     for (const socket of sockets) socket.destroy()
     server.close()
     await pg.close()
   }
+}
+
+test("a database that goes silent doesn't hold requests, and the app recovers by itself", async () => {
+  test.setTimeout(90_000)
+  await withDatabase((url, _pg, silence) =>
+    withApp(url, async (base) => {
+      const healthy = () => fetch(`${base}/api/health`).then((r) => r.ok)
+      await until("the database", healthy)
+      expect((await fetch(`${base}/api/overlay/some-token`)).status).toBe(404)
+
+      silence(true)
+      const started = Date.now()
+      await expectNoDatabase(base)
+      expect(Date.now() - started).toBeLessThan(12_000)
+
+      silence(false)
+      await until("the database to be back", healthy)
+      expect((await fetch(`${base}/api/overlay/some-token`)).status).toBe(404)
+    }),
+  )
+})
+
+test("a failed query is logged without its values", async () => {
+  test.setTimeout(60_000)
+  await withDatabase((url, pg) =>
+    withApp(url, async (base, output) => {
+      await until("the database", () => fetch(`${base}/api/health`).then((r) => r.ok))
+      const email = "log-values@example.test"
+      const post = (path: string) =>
+        fetch(`${base}/api/auth/${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: base, "x-forwarded-for": "10.1.2.3" },
+          body: JSON.stringify({ email, password: PASSWORD, name: "Log Values" }),
+        })
+      const signUp = await post("sign-up/email")
+      expect(signUp.status).toBe(200)
+      const { user, token } = (await signUp.json()) as { user: { id: string }; token: string }
+      const cookie = signUp.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ")
+
+      // Postgres answers a refused row with the whole row in the error's detail.
+      await pg.exec(`alter table "session" add constraint "refuse_all" check (false) not valid`)
+      expect((await post("sign-in/email")).ok).toBe(false)
+      await pg.exec(`alter table "session" rename column "token" to "token_gone"`)
+      expect((await fetch(`${base}/api/auth/get-session`, { headers: { cookie } })).ok).toBe(false)
+      await pg.exec(`alter table "user" rename column "email" to "email_gone"`)
+      expect((await post("sign-in/email")).ok).toBe(false)
+
+      // This one is logged by the app itself, not by Better Auth.
+      await pg.exec(`alter table "profile" rename column "overlay_token" to "overlay_token_gone"`)
+      expect((await fetch(`${base}/api/overlay/secret-overlay-link`)).status).toBe(503)
+
+      // What failed and where is still there: the SQL with placeholders, the reason and the call stack.
+      await until("the log", () => /from "profile"[^\n]* = \$1/.test(output()))
+      const log = output()
+      expect(log).toMatch(/insert into "session"[^\n]*\$1/)
+      expect(log).toContain("refuse_all")
+      expect(log).toMatch(/from "session"[^\n]* = \$1/)
+      expect(log).toMatch(/from "user"[^\n]* = \$1/)
+      expect(log).toMatch(/\[api\] request failed[^\n]*Failed query: select "user_id"[^\n]* from "profile" where [^\n]* = \$1/)
+      expect(log).toMatch(/\n\s+at /)
+      for (const value of [email, PASSWORD, "Log Values", token, user.id, "10.1.2.3", "secret-overlay-link", "params:", "Failing row"]) expect(log).not.toContain(value)
+    }),
+  )
 })
 
 /** Runs `check` with the Claude keys pointed at a local server. `reply` gets the key and how often it was used. */

@@ -252,7 +252,7 @@ drizzle/           SQL migration'ları, açılışta uygulanır
 - tanıtım sayfası, kayıt, giriş ve çıkış
 - paneldeki kurulum adımları, stil kaydetme ve overlay adreslerini yenileme
 - satır API'si, çeviri hafızası ve erken okumalar
-- kesintiler: overlay'de başarısız ayar sorguları ve çökme, veritabanı olmadan açılış, cevap vermeyi kesen veritabanı, istek sınırına takılan Claude anahtarı
+- kesintiler: overlay'de başarısız ayar sorguları ve çökme, veritabanı olmadan açılış, cevap vermeyi kesen veritabanı, başarısız sorgunun log satırları, istek sınırına takılan Claude anahtarı
 - altyazının bütün yolu: overlay [`tests/fixtures/subtitles.webm`](tests/fixtures) videosunu (uydurma İngilizce satırlar) tarayıcıda OCR ile okur, Türkçe satır overlay'de, telefon ekranında ve canlı durumda görünür
 
 ```sh
