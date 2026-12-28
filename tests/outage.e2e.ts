@@ -6,7 +6,7 @@ import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm"
 import { PostgresJsSession } from "drizzle-orm/postgres-js/session"
 import { expect } from "e2e"
 import { claudeRouter } from "../src/server/claude.ts"
-import { cleanQueryErrors, reasonIn, withoutValues } from "../src/server/log.ts"
+import { authLogger, cleanQueryErrors, reasonIn, withoutValues } from "../src/server/log.ts"
 import { PLAN_SLUG } from "../src/shared/settings.ts"
 import { PASSWORD, test } from "./support/fixtures.ts"
 
@@ -230,12 +230,25 @@ test("failed queries and calls are logged without their values", async () => {
         expect((await fetch(`${base}/api/auth/callback/google?${query}`, { redirect: "manual" })).status).toBe(302)
       }
 
+      const stranger = await fetch(`${base}/api/auth/sign-out`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie, origin: "https://stranger.test:8443" },
+        body: "{}",
+      })
+      expect(stranger.status).toBe(403)
+      const social = await fetch(`${base}/api/auth/sign-in/social`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: base },
+        body: JSON.stringify({ provider: "secret-provider" }),
+      })
+      expect(social.ok).toBe(false)
+
       // Better Auth logs a refused address. A very long one must not keep the server busy.
       const started = Date.now()
       const long = await fetch(`${base}/api/auth/sign-out`, {
         method: "POST",
         headers: { "content-type": "application/json", origin: base },
-        body: JSON.stringify({ callbackURL: `https://elsewhere.test/?by=${email}&token=secret-query&more=${"a".repeat(150_000)}` }),
+        body: JSON.stringify({ callbackURL: `https://elsewhere.test/secret-path?by=${email}&token=secret-query&more=${"a".repeat(150_000)}` }),
       })
       expect(long.status).toBe(403)
       expect(Date.now() - started).toBeLessThan(3_000)
@@ -269,7 +282,10 @@ test("failed queries and calls are logged without their values", async () => {
       expect(log).toMatch(/subscriptions list with reference_id failed[^\n]*422[^\n]*value_error/)
       expect(log).toMatch(/translate failed[^\n]*422[^\n]*value_error/)
       expect(log).toMatch(/Failed to parse state/)
-      expect(log).toMatch(/Invalid callbackURL: https:\/\/elsewhere.test/)
+      expect(log).toMatch(/State not found/)
+      expect(log).toMatch(/Provider not found/)
+      expect(log).toMatch(/Invalid callbackURL: https:\/\/elsewhere\.test\n/)
+      expect(log).toMatch(/Invalid origin: https:\/\/stranger\.test:8443\n/)
       expect(log).toMatch(/from "account"[^\n]* = \$1/)
       expect(log).toMatch(/fallback join for model account/)
       expect(log).toMatch(/fallback join for model user/)
@@ -280,7 +296,7 @@ test("failed queries and calls are logged without their values", async () => {
       expect(log).toMatch(/from "user"[^\n]* = \$1/)
       expect(log).toMatch(/\[api\] request failed[^\n]*Failed query: select "user_id"[^\n]* from "profile" where [^\n]* = \$1/)
       expect(log).toMatch(/\n\s+at /)
-      const values = [email, PASSWORD, "Log Values", token, user.id, "10.1.2.3", "secret-reference", "secret-state", "secret-error", "secret-query", "secret subtitle", "secret-overlay-link", "params:", "Failing row", "a".repeat(100)]
+      const values = [email, PASSWORD, "Log Values", token, user.id, "10.1.2.3", "secret-reference", "secret-state", "secret-error", "secret-query", "secret-path", "secret-provider", "secret subtitle", "secret-overlay-link", "params:", "Failing row", "a".repeat(100)]
       for (const value of values) expect(log).not.toContain(value)
     }, {
       args: ["--import", `data:text/javascript,${encodeURIComponent(REFUSING)}`],
@@ -313,6 +329,10 @@ test("bad input and unreadable JSON lose what they quote", () => {
   withoutValues(bad)
   expect(bad.stack).toBe('PostgresError: invalid input syntax for type integer: "…"\n    at query (db.js:1:2)')
 
+  const german = Object.assign(new Error("ungültige Eingabesyntax für Typ integer: „secret“"), { severity: "FEHLER", code: "22P02" })
+  withoutValues(german)
+  expect(german.message).toBe('ungültige Eingabesyntax für Typ integer: "…"')
+
   let unreadable: unknown
   try {
     JSON.parse('{"a": secret}')
@@ -332,12 +352,43 @@ test("a transaction that can't be saved fails without its values", async () => {
 })
 
 test("an error answer keeps its kind but not what it repeats", () => {
-  const answer = { error: "secret line", detail: [{ type: "value_error", loc: ["body", "messages", 1], msg: "bad: secret line", input: "secret line" }] }
+  const answer = { error: "secret", detail: [{ type: "value_error", loc: ["body", "messages", 1], msg: "bad: secret line", input: "secret line" }] }
   expect(reasonIn(JSON.stringify(answer))).toBe('{"error":"…","detail":[{"type":"value_error","loc":["body","messages",1],"msg":"…","input":"…"}]}')
   expect(reasonIn("<p>secret line</p>")).toBe("…")
   const polar = Object.assign(new Error("Polar API returned a server error: 502 - secret line"), { statusCode: 502 })
   withoutValues(withoutValues(polar))
   expect(polar.message).toBe('Polar API returned a server error: 502 - …')
+})
+
+test("Better Auth's log lines keep names and hosts, not values", () => {
+  const lines: unknown[][] = []
+  const log = (...parts: unknown[]) => authLogger.log("error", ...parts)
+  const print = console.error
+  console.error = (...line) => lines.push(line)
+  try {
+    for (const address of ["http://localhost:3000", "https://a.test/secret", "//a.test/secret", 'https://a.test/x" secret', "secret"]) log(`Invalid origin: ${address}`)
+    log("No mail to a@secret.test (see https://better-auth.com/docs/email)", "secret")
+    const error = Object.assign(new Error("odd") as Error & Record<string, unknown>, { code: "odd_error", input: "secret", bytes: Buffer.alloc(100_000) })
+    error.self = error
+    // Everything points at everything, like a request and its socket.
+    const parts: Record<string, unknown>[] = Array.from({ length: 40 }, () => ({}))
+    for (const part of parts) parts.forEach((other, i) => (part[`part${i}`] = other))
+    error.parts = parts
+    log(error)
+  } finally {
+    console.error = print
+  }
+  const label = "ERROR [Better Auth]:"
+  expect(lines.slice(0, 6)).toEqual([
+    [`${label} Invalid origin: http://localhost:3000`],
+    [`${label} Invalid origin: https://a.test`],
+    [`${label} Invalid origin: …`],
+    [`${label} Invalid origin: https://a.test`],
+    [`${label} Invalid origin: …`],
+    [`${label} No mail to …@… (see https://better-auth.com/docs/email)`, "…"],
+  ])
+  const printed = lines[6]![1] as Error & Record<string, unknown>
+  expect([printed.message, printed.code, printed.input, printed.bytes, printed.self]).toEqual(["odd", "odd_error", "…", "…", "…"])
 })
 
 /** Runs `check` with the Claude keys pointed at a local server. `reply` gets the key and how often it was used. */

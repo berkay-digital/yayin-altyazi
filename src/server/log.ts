@@ -80,33 +80,34 @@ export function logFailure(what: string, error: unknown) {
 
 /** What may be printed as it is, by the name it is logged under: names and kinds of things, never what users sent. */
 const NAMES = new Set(
-  "action connector error errorCodes field hostname limit loc model operation operator path provider providerId reason status statusCode type".split(" "),
+  "action connector errorCodes field hostname limit loc model operation operator reason status statusCode type".split(" "),
 )
 
 /** The same shape with every value left out, except single words and numbers under the names above. */
-function namesOnly(value: unknown, name = "", depth = 0): unknown {
-  if (value instanceof Error) return forLog(value, depth)
+function namesOnly(value: unknown, name = "", depth = 0, seen = new Set<unknown>()): unknown {
   if (value === null || value === undefined || typeof value === "boolean") return value
-  if (typeof value !== "object") return NAMES.has(name) && /^[\w.:/-]{1,80}$/.test(String(value)) ? value : "…"
-  if (depth > 5) return "…"
-  if (Array.isArray(value)) return value.map((item) => namesOnly(item, name, depth + 1))
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, namesOnly(item, key, depth + 1)]))
+  if (typeof value !== "object") return NAMES.has(name) && /^[\w.-]{1,60}$/.test(String(value)) ? value : "…"
+  if (depth > 5 || seen.has(value) || ArrayBuffer.isView(value)) return "…"
+  seen.add(value)
+  if (value instanceof Error) return forLog(value, depth, seen)
+  if (Array.isArray(value)) return value.slice(0, 20).map((item) => namesOnly(item, name, depth + 1, seen))
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, namesOnly(item, key, depth + 1, seen)]))
 }
 
 /**
  * What to print of an error. Libraries hang more on theirs than the message: a sign-in state, an answer's body. Those
  * fields may still be needed, so this is a copy. The errors `withoutValues` knows are printed as they are.
  */
-function forLog(error: Error, depth = 0): Error {
+function forLog(error: Error, depth = 0, seen = new Set<unknown>([error])): Error {
   withoutValues(error)
   if ("query" in error || "severity" in error) return error
   const copy = new Error(error.message)
   copy.stack = error.stack
   Object.defineProperty(copy, "name", { value: error.name })
-  if (error.cause instanceof Error && depth < 5) Object.defineProperty(copy, "cause", { value: forLog(error.cause, depth + 1) })
+  if (error.cause) Object.defineProperty(copy, "cause", { value: namesOnly(error.cause, "", depth + 1, seen) })
   for (const [key, value] of Object.entries(error)) {
     // An error's code says what kind of failure it is.
-    if (!["name", "message", "stack", "cause"].includes(key)) Object.assign(copy, { [key]: namesOnly(value, key === "code" ? "type" : key, depth + 1) })
+    if (!["name", "message", "stack", "cause"].includes(key)) Object.assign(copy, { [key]: namesOnly(value, key === "code" ? "type" : key, depth + 1, seen) })
   }
   return copy
 }
@@ -120,14 +121,16 @@ export function reasonIn(answer: string): string {
   }
 }
 
-/** Only the start of a text: some hold what a visitor sent, at any length. */
-const cleanText = (text: string) =>
-  text
-    .slice(0, 2_000)
-    // Of an address only the host, except in Better Auth's links to its own documentation.
-    .replace(/(\b[a-z]+:\/\/)(?!better-auth\.com\/)([^\s"'/?#]+)[^\s"']+/gi, "$1$2/…")
-    .replace(/[?#][^\s"']+/g, "?…")
-    .replace(/(?<![^\s"'<>@])[^\s"'<>@]+@[^\s"'<>]+/g, "…@…")
+/** Better Auth's own sentences. Some end in an address a visitor sent, of any length: only its host is kept. */
+function cleanText(text: string): string {
+  const start = text.slice(0, 2_000)
+  const refused = /^(Invalid \w+: )([\s\S]*)$/.exec(start)
+  if (refused) {
+    const url = URL.parse(refused[2]!)
+    return refused[1] + (url?.host ? `${url.protocol}//${url.host}` : "…")
+  }
+  return start.replace(/[?#][^\s"']+/g, "?…").replace(/(?<![^\s"'<>@])[^\s"'<>@]+@[^\s"'<>]+/g, "…@…")
+}
 
 /** Better Auth and its plugins log through this. They pass what they were working on: search values, ids, URLs. */
 export const authLogger = {
