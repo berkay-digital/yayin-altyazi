@@ -55,25 +55,37 @@ const NAMES = new Set(
   "action connector error errorCodes field hostname limit loc model operation operator path provider providerId reason type".split(" "),
 )
 
-/** The same shape with every value left out, except under the names above. */
+/** The same shape with every value left out, except single words and numbers under the names above. */
 function namesOnly(value: unknown, name = "", depth = 0): unknown {
   if (value instanceof Error) return withoutValues(value)
   if (value === null || value === undefined || typeof value === "boolean") return value
-  if (typeof value !== "object") return NAMES.has(name) ? value : "…"
+  if (typeof value !== "object") return NAMES.has(name) && /^[\w.:/-]{1,80}$/.test(String(value)) ? value : "…"
   if (depth > 5) return "…"
   if (Array.isArray(value)) return value.map((item) => namesOnly(item, name, depth + 1))
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, namesOnly(item, key, depth + 1)]))
 }
 
+/** What a server's error answer (JSON) says went wrong, without what it repeats from the request. */
+export function reasonIn(answer: string): string {
+  try {
+    return JSON.stringify(namesOnly(JSON.parse(answer)))
+  } catch {
+    return "…"
+  }
+}
+
+/** Only the start of a text: some hold what a visitor sent, at any length, and these patterns are slow on long ones. */
+const cleanText = (text: string) =>
+  text
+    .slice(0, 2_000)
+    .replace(/[^\s"'<>@]+@[^\s"'<>@]+/g, "…@…")
+    .replace(/(\/[^\s"'?#]*)[?#][^\s"']*/g, "$1?…")
+
 /** Better Auth and its plugins log through this. They pass what they were working on: search values, ids, URLs. */
 export const authLogger = {
   log(level: "debug" | "info" | "warn" | "error", ...parts: unknown[]) {
     const print = level === "error" ? console.error : level === "warn" ? console.warn : console.log
-    const [message, ...rest] = parts.map((part) =>
-      typeof part === "string"
-        ? part.replace(/[^\s"'<>@]+@[^\s"'<>@]+/g, "…@…").replace(/(\/[^\s"'?#]*)[?#][^\s"']*/g, "$1?…")
-        : namesOnly(part),
-    )
+    const [message, ...rest] = parts.map((part) => (typeof part === "string" ? cleanText(part) : namesOnly(part)))
     const label = `${level.toUpperCase()} [Better Auth]:`
     // In one piece, because an error report takes the first text as its note.
     if (typeof message === "string") print(`${label} ${message}`, ...rest)
