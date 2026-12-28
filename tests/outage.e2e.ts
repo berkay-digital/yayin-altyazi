@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process"
 import { createServer, type Server } from "node:http"
-import { createServer as createTcpServer, type AddressInfo, type Server as TcpServer } from "node:net"
+import { createServer as createTcpServer, type AddressInfo, type Server as TcpServer, type Socket } from "node:net"
+import { PGlite } from "@electric-sql/pglite"
+import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm"
 import { expect } from "e2e"
 import { claudeRouter } from "../src/server/claude.ts"
 import { test } from "./support/fixtures.ts"
@@ -71,13 +73,11 @@ test("the phone view connects again after an error answer", async ({ newAccount,
   expect(calls).toBe(2)
 })
 
-test("the app starts and answers while its database is away", async ({ request }) => {
-  test.setTimeout(60_000)
-  // Two ports nothing listens on: one for the app, one for the missing database.
-  const probes = [createTcpServer(), createTcpServer()]
-  const [port, dbPort] = await Promise.all(probes.map(listen))
-  await Promise.all(probes.map((p) => new Promise((resolve) => p.close(resolve))))
-
+/** Starts the built app a second time, on a free port and with the given database, for as long as `check` runs. */
+async function withApp(databaseUrl: string, check: (base: string) => Promise<void>) {
+  const probe = createTcpServer()
+  const port = await listen(probe)
+  await new Promise((resolve) => probe.close(resolve))
   const base = `http://127.0.0.1:${port}`
   const server = spawn(process.execPath, [".output/server/index.mjs"], {
     stdio: "ignore",
@@ -88,22 +88,86 @@ test("the app starts and answers while its database is away", async ({ request }
       PORT: String(port),
       BETTER_AUTH_URL: base,
       BETTER_AUTH_SECRET: "e2e-only-secret-e2e-only-secret-0000",
-      DATABASE_URL: `postgres://e2e:e2e@127.0.0.1:${dbPort}/e2e`,
+      DATABASE_URL: databaseUrl,
+      // Never called here, only needed for a healthy /api/health.
+      AI_BASE_URL: "http://127.0.0.1:9/v1",
+      AI_API_KEY: "e2e",
+      AI_MODEL: "mock",
     },
   })
   try {
     await until("the app", () => fetch(`${base}/api/up`).then((r) => r.ok, () => false))
-    expect(await request.get(`${base}/`)).toBeOK()
-
-    const [health, config] = await Promise.all([fetch(`${base}/api/health`), fetch(`${base}/api/overlay/some-token`)])
-    expect(health.status).toBe(503)
-    expect(await health.json()).toMatchObject({ ok: false, db: false })
-    // Not JSON: overlay pages from before an update would take it for their config.
-    expect(config.status).toBe(503)
-    expect(config.headers.get("content-type")).toContain("text/plain")
-    expect((await fetch(`${base}/api/up`)).status).toBe(200)
+    await check(base)
   } finally {
     server.kill("SIGKILL")
+  }
+}
+
+/** While the database is away, the app says so, and overlay pages get an answer they can't take for their config. */
+async function expectNoDatabase(base: string) {
+  const [health, config] = await Promise.all([fetch(`${base}/api/health`), fetch(`${base}/api/overlay/some-token`)])
+  expect(health.status).toBe(503)
+  expect(await health.json()).toMatchObject({ ok: false, db: false })
+  // Not JSON: overlay pages from before an update would take it for their config.
+  expect(config.status).toBe(503)
+  expect(config.headers.get("content-type")).toContain("text/plain")
+  expect((await fetch(`${base}/api/up`)).status).toBe(200)
+}
+
+test("the app starts and answers while its database is away", async ({ request }) => {
+  test.setTimeout(60_000)
+  // A port nothing listens on.
+  const probe = createTcpServer()
+  const dbPort = await listen(probe)
+  await new Promise((resolve) => probe.close(resolve))
+
+  await withApp(`postgres://e2e:e2e@127.0.0.1:${dbPort}/e2e`, async (base) => {
+    expect(await request.get(`${base}/`)).toBeOK()
+    await expectNoDatabase(base)
+  })
+})
+
+test("a database that goes silent doesn't hold requests, and the app recovers by itself", async () => {
+  test.setTimeout(90_000)
+  // The embedded database behind a socket. Silent means that connections stay open but get no answer.
+  const pg = await PGlite.create({ extensions: { pg_trgm } })
+  let silent = false
+  const sockets = new Set<Socket>()
+  const server = createTcpServer((socket) => {
+    sockets.add(socket)
+    socket.on("error", () => {})
+    socket.on("data", async (message) => {
+      if (silent) return
+      try {
+        const answer = await pg.execProtocolRaw(message)
+        if (!silent && !socket.destroyed) socket.write(answer)
+      } catch {
+        // A cancel request, which this database doesn't take, or the end of the test.
+        socket.destroy()
+      }
+    })
+  })
+  const dbPort = await listen(server)
+  try {
+    // All connections share one session here, so named prepared statements would clash.
+    await withApp(`postgres://postgres:postgres@127.0.0.1:${dbPort}/postgres?prepare=false`, async (base) => {
+      const healthy = () => fetch(`${base}/api/health`).then((r) => r.ok)
+      await until("the database", healthy)
+      expect((await fetch(`${base}/api/overlay/some-token`)).status).toBe(404)
+
+      silent = true
+      const started = Date.now()
+      await expectNoDatabase(base)
+      expect(Date.now() - started).toBeLessThan(12_000)
+
+      silent = false
+      await until("the database to be back", healthy)
+      expect((await fetch(`${base}/api/overlay/some-token`)).status).toBe(404)
+    })
+  } finally {
+    for (const socket of sockets) socket.destroy()
+    server.close()
+    await pg.close()
   }
 })
 
