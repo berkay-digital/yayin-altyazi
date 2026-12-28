@@ -3,9 +3,10 @@ import { createServer, type Server } from "node:http"
 import { createServer as createTcpServer, type AddressInfo, type Server as TcpServer, type Socket } from "node:net"
 import { PGlite } from "@electric-sql/pglite"
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm"
+import { PostgresJsSession } from "drizzle-orm/postgres-js/session"
 import { expect } from "e2e"
 import { claudeRouter } from "../src/server/claude.ts"
-import { reasonIn, withoutValues } from "../src/server/log.ts"
+import { cleanQueryErrors, reasonIn, withoutValues } from "../src/server/log.ts"
 import { PLAN_SLUG } from "../src/shared/settings.ts"
 import { PASSWORD, test } from "./support/fixtures.ts"
 
@@ -287,6 +288,31 @@ test("an error keeps its call stack when its values are taken out", () => {
   expect(once).not.toContain("secret-value")
   withoutValues(failed)
   expect(failed.stack).toBe(once)
+})
+
+test("bad input and unreadable JSON lose what they quote", () => {
+  // The Postgres driver cuts the stack's first line where the message has a line break.
+  const bad = Object.assign(new Error('invalid input syntax for type integer: "secret\nline"'), { severity: "ERROR", code: "22P02", stack: 'PostgresError: invalid input syntax for type integer: "secret\n    at query (db.js:1:2)' })
+  bad.name = "PostgresError"
+  withoutValues(bad)
+  expect(bad.stack).toBe('PostgresError: invalid input syntax for type integer: "…"\n    at query (db.js:1:2)')
+
+  let unreadable: unknown
+  try {
+    JSON.parse('{"a": secret}')
+  } catch (error) {
+    unreadable = withoutValues(error)
+  }
+  expect((unreadable as Error).message).toBe('Unexpected token "…" is not valid JSON')
+})
+
+test("a transaction that can't be saved fails without its values", async () => {
+  cleanQueryErrors()
+  const refused = Object.assign(new Error('violates foreign key constraint "a_b"'), { severity: "ERROR", code: "23503", detail: "Key (email)=(secret) is not present" })
+  const session = new PostgresJsSession({ begin: () => Promise.reject(refused) } as never, {} as never, undefined)
+  const error = await session.transaction(async () => {}).catch((e: unknown) => e)
+  expect(error).toBe(refused)
+  expect("detail" in refused).toBe(false)
 })
 
 test("an error answer keeps its kind but not what it repeats", () => {

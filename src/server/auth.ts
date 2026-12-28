@@ -19,7 +19,8 @@ function polarPlugins() {
     accessToken: process.env.POLAR_ACCESS_TOKEN!,
     environment: process.env.POLAR_ENV === "production" ? "production" : "sandbox",
   })
-  // The plugin prints Polar's errors itself, so they are cleaned before it sees them.
+  // The plugin prints Polar's errors itself, so they are cleaned before it sees them. Its organization sync, which
+  // is off, would need the values in them.
   const parse = client.parseResponse.bind(client)
   client.parseResponse = async <T>(...args: Parameters<typeof parse>) => {
     try {

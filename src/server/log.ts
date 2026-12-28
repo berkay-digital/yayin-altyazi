@@ -1,3 +1,6 @@
+import { PgPreparedQuery } from "drizzle-orm/pg-core"
+import { PostgresJsSession } from "drizzle-orm/postgres-js/session"
+
 /** The error and what caused it, outermost first. */
 function chain(error: unknown): Error[] {
   const errors: Error[] = []
@@ -38,12 +41,36 @@ export function withoutValues(error: unknown): unknown {
       e.message = `${before.split(" - ", 1)[0]} - ${JSON.stringify(e.error) ?? "…"}`
     } else continue
     if (e.message !== before) {
-      const at = stack?.indexOf(before) ?? -1
-      e.stack = `${e.name}: ${e.message}${at < 0 ? "" : stack!.slice(at + before.length)}`
+      // The Postgres driver keeps only the first line of the message in the stack.
+      const shown = stack?.includes(before) ? before : before.split("\n", 1)[0]!
+      const calls = stack?.slice(stack.indexOf(shown) + shown.length) ?? ""
+      e.stack = `${e.name}: ${e.message}${/^\n\s+at /.test(calls) ? calls : ""}`
     }
     for (const field of VALUE_FIELDS) delete (e as unknown as Record<string, unknown>)[field]
   }
   return error
+}
+
+/**
+ * Drizzle writes a failed query's values into the error's message, and libraries print that message (Better Auth
+ * does). Every query of every driver goes through `queryWithCache`, and what starts and ends a transaction through
+ * `transaction`, so the errors are cleaned there, before anyone sees them.
+ */
+export function cleanQueryErrors() {
+  const clean = (prototype: object, name: string) => {
+    const methods = prototype as Record<string, (...args: unknown[]) => Promise<unknown>>
+    const run = methods[name]
+    if (typeof run !== "function") throw new Error(`Drizzle no longer has ${name}, so query errors would show their values`)
+    methods[name] = async function (...args) {
+      try {
+        return await run.apply(this, args)
+      } catch (error) {
+        throw withoutValues(error)
+      }
+    }
+  }
+  clean(PgPreparedQuery.prototype, "queryWithCache")
+  clean(PostgresJsSession.prototype, "transaction")
 }
 
 export function logFailure(what: string, error: unknown) {
@@ -74,12 +101,12 @@ export function reasonIn(answer: string): string {
   }
 }
 
-/** Only the start of a text: some hold what a visitor sent, at any length, and these patterns are slow on long ones. */
+/** Only the start of a text: some hold what a visitor sent, at any length, and the first pattern is slow on long ones. */
 const cleanText = (text: string) =>
   text
     .slice(0, 2_000)
     .replace(/[^\s"'<>@]+@[^\s"'<>@]+/g, "…@…")
-    .replace(/(\/[^\s"'?#]*)[?#][^\s"']*/g, "$1?…")
+    .replace(/[?#][^\s"']+/g, "?…")
 
 /** Better Auth and its plugins log through this. They pass what they were working on: search values, ids, URLs. */
 export const authLogger = {
