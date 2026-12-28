@@ -12,9 +12,31 @@ export function databaseErrorCode(error: unknown): string | undefined {
     .find((code) => typeof code === "string")
 }
 
-/** Database errors repeat the query's values (subtitle lines, emails), so only their code and call stack are printed. */
+/** Where Drizzle, the drivers and Postgres put a query's values: parameters, or whole rows ("Key (email)=(...)"). */
+const VALUE_FIELDS = ["params", "parameters", "args", "detail", "where"]
+const QUOTED = /["'«„“][\s\S]*["'»”“]/
+
+/**
+ * Takes a failed query's values (session tokens, emails, subtitle lines) out of its error, in place. What is left
+ * still says what went wrong and where: the SQL with its placeholders, the code, the constraint and the call stack.
+ * Cleaning an error twice changes nothing more.
+ */
+export function withoutValues(error: unknown): unknown {
+  for (const e of chain(error) as (Error & { query?: unknown; code?: unknown })[]) {
+    const drizzle = "query" in e && e.message.startsWith("Failed query:")
+    if (!drizzle && !("query" in e) && !("severity" in e)) continue
+    // Read before the message changes: the stack repeats it, and may only be put together now.
+    const { message: before, stack } = e
+    if (drizzle) e.message = `Failed query: ${String(e.query)}`
+    // Postgres quotes names in its messages, except for bad input (class 22), where it quotes the value. So does Node.
+    else if (!("severity" in e) || String(e.code).startsWith("22")) e.message = before.replace(QUOTED, '"…"')
+    const at = stack?.indexOf(before) ?? -1
+    e.stack = `${e.name}: ${e.message}${at < 0 ? "" : stack!.slice(at + before.length)}`
+    for (const field of VALUE_FIELDS) delete (e as unknown as Record<string, unknown>)[field]
+  }
+  return error
+}
+
 export function logFailure(what: string, error: unknown) {
-  if (!(error instanceof Error) || !chain(error).some((e) => "query" in e || "severity" in e)) return console.error(what, error)
-  const stack = error.stack?.split("\n").filter((l) => /^\s+at /.test(l)) ?? []
-  console.error([`${what}: database query failed (${databaseErrorCode(error) ?? "no code"})`, ...stack].join("\n"))
+  console.error(what, withoutValues(error))
 }

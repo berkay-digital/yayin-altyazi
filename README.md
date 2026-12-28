@@ -252,7 +252,7 @@ The suite in [`tests/`](tests) runs on [e2e](https://e2e.com) (Playwright undern
 - the landing page, sign-up, sign-in and sign-out
 - the dashboard's setup steps, saving a style and replacing the overlay links
 - the line API, the translation cache and early reads
-- outages: failed config polls and a crash in the overlay, a start without the database, a database that goes silent, a rate-limited Claude key
+- outages: failed config polls and a crash in the overlay, a start without the database, a database that goes silent, a failed query's log lines, a rate-limited Claude key
 - the whole subtitle path: the overlay reads [`tests/fixtures/subtitles.webm`](tests/fixtures) (invented English lines) with OCR in the browser, and the Turkish line shows on the overlay, the phone view and the live status
 
 ```sh
