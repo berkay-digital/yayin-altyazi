@@ -1,6 +1,7 @@
 import path from "node:path"
 import { PgPreparedQuery } from "drizzle-orm/pg-core"
 import { drizzle as drizzlePg } from "drizzle-orm/postgres-js"
+import { PostgresJsSession } from "drizzle-orm/postgres-js/session"
 import { migrate as migratePg } from "drizzle-orm/postgres-js/migrator"
 import postgres from "postgres"
 import { databaseErrorCode, logFailure, withoutValues } from "../log"
@@ -44,20 +45,24 @@ async function migrateOnce(url: string) {
 
 /**
  * Drizzle writes a failed query's values into the error's message, and libraries print that message (Better Auth
- * does). Every query of every driver goes through this method, so its errors are cleaned here, before anyone sees them.
+ * does). Every query of every driver goes through `queryWithCache`, and what starts and ends a transaction through
+ * `transaction`, so the errors are cleaned there, before anyone sees them.
  */
 function cleanQueryErrors() {
-  type Run = (sql: string, params: unknown[], query: () => Promise<unknown>) => Promise<unknown>
-  const prototype = PgPreparedQuery.prototype as unknown as { queryWithCache: Run }
-  const run = prototype.queryWithCache
-  if (typeof run !== "function") throw new Error("Drizzle no longer has queryWithCache, so query errors would show their values")
-  prototype.queryWithCache = async function (...args) {
-    try {
-      return await run.apply(this, args)
-    } catch (error) {
-      throw withoutValues(error)
+  const clean = (prototype: object, name: string) => {
+    const methods = prototype as Record<string, (...args: unknown[]) => Promise<unknown>>
+    const run = methods[name]
+    if (typeof run !== "function") throw new Error(`Drizzle no longer has ${name}, so query errors would show their values`)
+    methods[name] = async function (...args) {
+      try {
+        return await run.apply(this, args)
+      } catch (error) {
+        throw withoutValues(error)
+      }
     }
   }
+  clean(PgPreparedQuery.prototype, "queryWithCache")
+  clean(PostgresJsSession.prototype, "transaction")
 }
 
 function createDb() {

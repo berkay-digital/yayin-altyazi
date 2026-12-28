@@ -16,22 +16,31 @@ export function databaseErrorCode(error: unknown): string | undefined {
 const VALUE_FIELDS = ["params", "parameters", "args", "detail", "where"]
 const QUOTED = /["'«„“][\s\S]*["'»”“]/
 
+type Details = { query?: unknown; code?: unknown; statusCode?: unknown; error?: unknown }
+
 /**
- * Takes a failed query's values (session tokens, emails, subtitle lines) out of its error, in place. What is left
- * still says what went wrong and where: the SQL with its placeholders, the code, the constraint and the call stack.
- * Cleaning an error twice changes nothing more.
+ * Takes the values (session tokens, emails, subtitle lines) out of the error of a failed query, a failed call to
+ * Polar or unreadable JSON, in place. What is left still says what went wrong and where: the SQL with its
+ * placeholders, the code, the constraint and the call stack. Cleaning an error twice changes nothing more.
  */
 export function withoutValues(error: unknown): unknown {
-  for (const e of chain(error) as (Error & { query?: unknown; code?: unknown })[]) {
-    const drizzle = "query" in e && e.message.startsWith("Failed query:")
-    if (!drizzle && !("query" in e) && !("severity" in e)) continue
+  for (const e of chain(error) as (Error & Details)[]) {
     // Read before the message changes: the stack repeats it, and may only be put together now.
     const { message: before, stack } = e
-    if (drizzle) e.message = `Failed query: ${String(e.query)}`
-    // Postgres quotes names in its messages, except for bad input (class 22), where it quotes the value. So does Node.
-    else if (!("severity" in e) || String(e.code).startsWith("22")) e.message = before.replace(QUOTED, '"…"')
-    const at = stack?.indexOf(before) ?? -1
-    e.stack = `${e.name}: ${e.message}${at < 0 ? "" : stack!.slice(at + before.length)}`
+    if ("query" in e && before.startsWith("Failed query:")) e.message = `Failed query: ${String(e.query)}`
+    else if ("query" in e || "severity" in e) {
+      // Postgres quotes names in its messages, except for bad input (class 22), where it quotes the value. So does Node.
+      if (!("severity" in e) || String(e.code).startsWith("22")) e.message = before.replace(QUOTED, '"…"')
+    } else if (e instanceof SyntaxError) e.message = before.replace(QUOTED, '"…"')
+    else if ("statusCode" in e && before.startsWith("Polar API returned")) {
+      // Polar's answer repeats what it refused.
+      if ("error" in e) e.error = namesOnly(e.error)
+      e.message = `${before.split(" - ", 1)[0]} - ${JSON.stringify(e.error) ?? "…"}`
+    } else continue
+    if (e.message !== before) {
+      const at = stack?.indexOf(before) ?? -1
+      e.stack = `${e.name}: ${e.message}${at < 0 ? "" : stack!.slice(at + before.length)}`
+    }
     for (const field of VALUE_FIELDS) delete (e as unknown as Record<string, unknown>)[field]
   }
   return error
@@ -39,4 +48,35 @@ export function withoutValues(error: unknown): unknown {
 
 export function logFailure(what: string, error: unknown) {
   console.error(what, withoutValues(error))
+}
+
+/** What may be printed as it is, by the name it is logged under: names and kinds of things, never what users sent. */
+const NAMES = new Set(
+  "action connector error errorCodes field hostname limit loc model operation operator path provider providerId reason type".split(" "),
+)
+
+/** The same shape with every value left out, except under the names above. */
+function namesOnly(value: unknown, name = "", depth = 0): unknown {
+  if (value instanceof Error) return withoutValues(value)
+  if (value === null || value === undefined || typeof value === "boolean") return value
+  if (typeof value !== "object") return NAMES.has(name) ? value : "…"
+  if (depth > 5) return "…"
+  if (Array.isArray(value)) return value.map((item) => namesOnly(item, name, depth + 1))
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, namesOnly(item, key, depth + 1)]))
+}
+
+/** Better Auth and its plugins log through this. They pass what they were working on: search values, ids, URLs. */
+export const authLogger = {
+  log(level: "debug" | "info" | "warn" | "error", ...parts: unknown[]) {
+    const print = level === "error" ? console.error : level === "warn" ? console.warn : console.log
+    const [message, ...rest] = parts.map((part) =>
+      typeof part === "string"
+        ? part.replace(/[^\s"'<>@]+@[^\s"'<>@]+/g, "…@…").replace(/(\/[^\s"'?#]*)[?#][^\s"']*/g, "$1?…")
+        : namesOnly(part),
+    )
+    const label = `${level.toUpperCase()} [Better Auth]:`
+    // In one piece, because an error report takes the first text as its note.
+    if (typeof message === "string") print(`${label} ${message}`, ...rest)
+    else print(label, message, ...rest)
+  },
 }

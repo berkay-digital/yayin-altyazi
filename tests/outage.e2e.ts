@@ -5,6 +5,8 @@ import { PGlite } from "@electric-sql/pglite"
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm"
 import { expect } from "e2e"
 import { claudeRouter } from "../src/server/claude.ts"
+import { withoutValues } from "../src/server/log.ts"
+import { PLAN_SLUG } from "../src/shared/settings.ts"
 import { PASSWORD, test } from "./support/fixtures.ts"
 
 /** What happens when something the app depends on is away: the server, its database or a Claude key. */
@@ -74,13 +76,17 @@ test("the phone view connects again after an error answer", async ({ newAccount,
 })
 
 /** Starts the built app a second time, on a free port and with the given database, for as long as `check` runs. */
-async function withApp(databaseUrl: string, check: (base: string, output: () => string) => Promise<void>) {
+async function withApp(
+  databaseUrl: string,
+  check: (base: string, output: () => string) => Promise<void>,
+  { args = [], env = {} }: { args?: string[]; env?: Record<string, string> } = {},
+) {
   const probe = createTcpServer()
   const port = await listen(probe)
   await new Promise((resolve) => probe.close(resolve))
   const base = `http://127.0.0.1:${port}`
   let output = ""
-  const server = spawn(process.execPath, [".output/server/index.mjs"], {
+  const server = spawn(process.execPath, [...args, ".output/server/index.mjs"], {
     stdio: ["ignore", "pipe", "pipe"],
     env: {
       PATH: process.env.PATH,
@@ -94,6 +100,7 @@ async function withApp(databaseUrl: string, check: (base: string, output: () => 
       AI_BASE_URL: "http://127.0.0.1:9/v1",
       AI_API_KEY: "e2e",
       AI_MODEL: "mock",
+      ...env,
     },
   })
   for (const stream of [server.stdout, server.stderr]) stream.on("data", (chunk) => (output += chunk))
@@ -179,30 +186,53 @@ test("a database that goes silent doesn't hold requests, and the app recovers by
   )
 })
 
-test("a failed query is logged without its values", async () => {
+/** Polar, refusing everything. Like the real one, it repeats what it was sent. */
+const POLAR = `const real = globalThis.fetch
+globalThis.fetch = (url, init) => {
+  if (!String(url).includes("polar.sh")) return real(url, init)
+  const input = String(url) + " " + init?.body
+  const detail = [{ type: "value_error", loc: ["body", "customer_email"], msg: "not valid: " + input, input }]
+  return Promise.resolve(Response.json({ error: "RequestValidationError", detail }, { status: 422 }))
+}`
+
+test("failed queries and calls are logged without their values", async () => {
   test.setTimeout(60_000)
   await withDatabase((url, pg) =>
     withApp(url, async (base, output) => {
       await until("the database", () => fetch(`${base}/api/health`).then((r) => r.ok))
       const email = "log-values@example.test"
-      const post = (path: string) =>
+      const post = (path: string, cookie = "") =>
         fetch(`${base}/api/auth/${path}`, {
           method: "POST",
-          headers: { "content-type": "application/json", origin: base, "x-forwarded-for": "10.1.2.3" },
-          body: JSON.stringify({ email, password: PASSWORD, name: "Log Values" }),
+          headers: { "content-type": "application/json", origin: base, "x-forwarded-for": "10.1.2.3", cookie },
+          body: JSON.stringify(cookie ? { slug: PLAN_SLUG } : { email, password: PASSWORD, name: "Log Values" }),
         })
       const signUp = await post("sign-up/email")
       expect(signUp.status).toBe(200)
       const { user, token } = (await signUp.json()) as { user: { id: string }; token: string }
       const cookie = signUp.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ")
+      const get = (path: string) => fetch(`${base}/api/auth/${path}`, { headers: { cookie } })
 
-      // Postgres answers a refused row with the whole row in the error's detail.
+      expect((await post("checkout", cookie)).status).toBe(500)
+      expect((await get("customer/subscriptions/list?reference_id=secret-reference")).status).toBe(500)
+
+      // Sign-in reads the user, then the account by the user's id. Better Auth logs the second query itself.
+      await pg.exec(`alter table "account" rename column "password" to "password_gone"`)
+      expect((await post("sign-in/email")).ok).toBe(false)
+      await pg.exec(`alter table "account" rename column "password_gone" to "password"`)
+      // Postgres quotes a value of the wrong type in the error's message.
+      await pg.exec(`alter table "session" alter column "ip_address" type integer using 0`)
+      expect((await post("sign-in/email")).ok).toBe(false)
+      await pg.exec(`alter table "session" alter column "ip_address" type text`)
+      // It answers a refused row with the whole row in the error's detail.
       await pg.exec(`alter table "session" add constraint "refuse_all" check (false) not valid`)
       expect((await post("sign-in/email")).ok).toBe(false)
-      await pg.exec(`alter table "session" rename column "token" to "token_gone"`)
-      expect((await fetch(`${base}/api/auth/get-session`, { headers: { cookie } })).ok).toBe(false)
+      // The session is still found, then its user isn't.
       await pg.exec(`alter table "user" rename column "email" to "email_gone"`)
+      expect((await get("get-session")).ok).toBe(false)
       expect((await post("sign-in/email")).ok).toBe(false)
+      await pg.exec(`alter table "session" rename column "token" to "token_gone"`)
+      expect((await get("get-session")).ok).toBe(false)
 
       // This one is logged by the app itself, not by Better Auth.
       await pg.exec(`alter table "profile" rename column "overlay_token" to "overlay_token_gone"`)
@@ -211,15 +241,42 @@ test("a failed query is logged without its values", async () => {
       // What failed and where is still there: the SQL with placeholders, the reason and the call stack.
       await until("the log", () => /from "profile"[^\n]* = \$1/.test(output()))
       const log = output()
+      expect(log).toMatch(/Polar checkout creation failed[^\n]*422[^\n]*value_error[^\n]*customer_email/)
+      expect(log).toMatch(/subscriptions list with reference_id failed[^\n]*422[^\n]*value_error/)
+      expect(log).toMatch(/from "account"[^\n]* = \$1/)
+      expect(log).toMatch(/fallback join for model account/)
+      expect(log).toMatch(/fallback join for model user/)
+      expect(log).toContain("22P02")
       expect(log).toMatch(/insert into "session"[^\n]*\$1/)
       expect(log).toContain("refuse_all")
       expect(log).toMatch(/from "session"[^\n]* = \$1/)
       expect(log).toMatch(/from "user"[^\n]* = \$1/)
       expect(log).toMatch(/\[api\] request failed[^\n]*Failed query: select "user_id"[^\n]* from "profile" where [^\n]* = \$1/)
       expect(log).toMatch(/\n\s+at /)
-      for (const value of [email, PASSWORD, "Log Values", token, user.id, "10.1.2.3", "secret-overlay-link", "params:", "Failing row"]) expect(log).not.toContain(value)
+      const values = [email, PASSWORD, "Log Values", token, user.id, "10.1.2.3", "secret-reference", "secret-overlay-link", "params:", "Failing row"]
+      for (const value of values) expect(log).not.toContain(value)
+    }, {
+      args: ["--import", `data:text/javascript,${encodeURIComponent(POLAR)}`],
+      env: { POLAR_ACCESS_TOKEN: "e2e", POLAR_PRODUCT: "e2e" },
     }),
   )
+})
+
+test("an error keeps its call stack when its values are taken out", () => {
+  // Node's error for a refused connection has no message of its own.
+  const refused = Object.assign(new AggregateError([]), { code: "ECONNREFUSED", query: "select $1", parameters: ["secret-value"] })
+  const stack = refused.stack
+  withoutValues(withoutValues(refused))
+  expect(refused.stack).toBe(stack)
+  expect(refused).not.toHaveProperty("parameters")
+
+  const failed = Object.assign(new Error("Failed query: select $1\nparams: secret-value"), { query: "select $1", params: ["secret-value"] })
+  withoutValues(failed)
+  const once = failed.stack
+  expect(once).toContain("Error: Failed query: select $1\n    at ")
+  expect(once).not.toContain("secret-value")
+  withoutValues(failed)
+  expect(failed.stack).toBe(once)
 })
 
 /** Runs `check` with the Claude keys pointed at a local server. `reply` gets the key and how often it was used. */
