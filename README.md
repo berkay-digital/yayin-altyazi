@@ -172,7 +172,7 @@ Health checks:
 - `/api/up` returns 200 while the process answers, and 503 only when the start failed for good (a broken migration, a wrong database password). Use it for the container health check: an outage of the database or the model then doesn't restart the app. The image has no `curl`, so check with `node -e "fetch('http://127.0.0.1:3000/api/up').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"`.
 - `/api/health` returns 200 when the database answers and the translation backend is ready. Use it for monitoring.
 
-The app can start before Postgres. It keeps trying to connect, and API routes answer 503 until the database is there.
+The app can start before Postgres. It keeps trying to connect, and API routes answer 503 until the database is there. If the database stops answering later, a query gives up after 5 to 7 seconds, and the app reconnects by itself.
 
 > [!NOTE]
 > Regular Chrome asks for permission before a website can reach `127.0.0.1`. If the dashboard can't see OBS, allow local network access for the site, or open the dashboard as an OBS custom dock.
@@ -252,7 +252,7 @@ The suite in [`tests/`](tests) runs on [e2e](https://e2e.com) (Playwright undern
 - the landing page, sign-up, sign-in and sign-out
 - the dashboard's setup steps, saving a style and replacing the overlay links
 - the line API, the translation cache and early reads
-- outages: failed config polls and a crash in the overlay, a start without the database, a rate-limited Claude key
+- outages: failed config polls and a crash in the overlay, a start without the database, a database that goes silent, a rate-limited Claude key
 - the whole subtitle path: the overlay reads [`tests/fixtures/subtitles.webm`](tests/fixtures) (invented English lines) with OCR in the browser, and the Turkish line shows on the overlay, the phone view and the live status
 
 ```sh

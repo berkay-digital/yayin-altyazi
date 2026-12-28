@@ -31,17 +31,33 @@ async function migrateWhenUp(migrate: () => Promise<void>) {
   }
 }
 
+/** Runs on a connection of its own, without a time limit: a migration may take much longer than a request's queries. */
+async function migrateOnce(url: string) {
+  const client = postgres(url, { max: 1, connect_timeout: 5 })
+  try {
+    await migratePg(drizzlePg(client), { migrationsFolder })
+  } finally {
+    void client.end({ timeout: 5 }).catch(() => {})
+  }
+}
+
 function createDb() {
   const url = process.env.DATABASE_URL
   if (url) {
     const client = postgres(url, {
       max: 10,
       connect_timeout: 5,
+      // A database that goes silent without closing its connections would otherwise hold every request for as long
+      // as TCP takes to notice, which can be many minutes. A query gets 5 s, waiting for a connection included; if
+      // its cancel isn't answered in 2 s either, the connection is dropped and the next query opens a new one.
+      query_timeout: 5,
+      queue_timeout: 5,
+      cancel_timeout: 2,
       // Seconds between reconnects. The default grows to 20 s, which would outlast a short database restart.
       backoff: (retries) => Math.min(0.1 * 2 ** retries, 2),
     })
     const db = drizzlePg(client, { schema })
-    return { db, ready: migrateWhenUp(() => migratePg(db, { migrationsFolder })) }
+    return { db, ready: migrateWhenUp(() => migrateOnce(url)) }
   }
   // Local development: in-process Postgres (PGlite) stored on disk.
   return createPglite()
