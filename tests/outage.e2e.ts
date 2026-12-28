@@ -187,10 +187,10 @@ test("a database that goes silent doesn't hold requests, and the app recovers by
   )
 })
 
-/** Polar, refusing everything. Like the real one, it repeats what it was sent. */
-const POLAR = `const real = globalThis.fetch
+/** Polar and the translation backend, refusing everything. Like real ones, they repeat what they were sent. */
+const REFUSING = `const real = globalThis.fetch
 globalThis.fetch = (url, init) => {
-  if (!String(url).includes("polar.sh")) return real(url, init)
+  if (!String(url).startsWith("https:")) return real(url, init)
   const input = String(url) + " " + init?.body
   const detail = [{ type: "value_error", loc: ["body", "customer_email"], msg: "not valid: " + input, input }]
   return Promise.resolve(Response.json({ error: "RequestValidationError", detail }, { status: 422 }))
@@ -217,12 +217,25 @@ test("failed queries and calls are logged without their values", async () => {
       expect((await post("checkout", cookie)).status).toBe(500)
       expect((await get("customer/subscriptions/list?reference_id=secret-reference")).status).toBe(500)
 
+      const { rows } = await pg.query<{ overlay_token: string }>(`select "overlay_token" from "profile"`)
+      const line = await fetch(`${base}/api/overlay/${rows[0]!.overlay_token}/line`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ en: "This is a secret subtitle." }),
+      })
+      expect(line.status).toBe(502)
+
+      // A sign-in that comes back from elsewhere with a state or an error nobody here knows.
+      for (const query of ["code=x&state=secret-state", "error=secret-error"]) {
+        expect((await fetch(`${base}/api/auth/callback/google?${query}`, { redirect: "manual" })).status).toBe(302)
+      }
+
       // Better Auth logs a refused address. A very long one must not keep the server busy.
       const started = Date.now()
       const long = await fetch(`${base}/api/auth/sign-out`, {
         method: "POST",
         headers: { "content-type": "application/json", origin: base },
-        body: JSON.stringify({ callbackURL: `https://elsewhere.test/${"a".repeat(150_000)}` }),
+        body: JSON.stringify({ callbackURL: `https://elsewhere.test/?by=${email}&token=secret-query&more=${"a".repeat(150_000)}` }),
       })
       expect(long.status).toBe(403)
       expect(Date.now() - started).toBeLessThan(3_000)
@@ -254,6 +267,9 @@ test("failed queries and calls are logged without their values", async () => {
       const log = output()
       expect(log).toMatch(/Polar checkout creation failed[^\n]*422[^\n]*value_error[^\n]*customer_email/)
       expect(log).toMatch(/subscriptions list with reference_id failed[^\n]*422[^\n]*value_error/)
+      expect(log).toMatch(/translate failed[^\n]*422[^\n]*value_error/)
+      expect(log).toMatch(/Failed to parse state/)
+      expect(log).toMatch(/Invalid callbackURL: https:\/\/elsewhere.test/)
       expect(log).toMatch(/from "account"[^\n]* = \$1/)
       expect(log).toMatch(/fallback join for model account/)
       expect(log).toMatch(/fallback join for model user/)
@@ -264,11 +280,11 @@ test("failed queries and calls are logged without their values", async () => {
       expect(log).toMatch(/from "user"[^\n]* = \$1/)
       expect(log).toMatch(/\[api\] request failed[^\n]*Failed query: select "user_id"[^\n]* from "profile" where [^\n]* = \$1/)
       expect(log).toMatch(/\n\s+at /)
-      const values = [email, PASSWORD, "Log Values", token, user.id, "10.1.2.3", "secret-reference", "secret-overlay-link", "params:", "Failing row", "a".repeat(2_001)]
+      const values = [email, PASSWORD, "Log Values", token, user.id, "10.1.2.3", "secret-reference", "secret-state", "secret-error", "secret-query", "secret subtitle", "secret-overlay-link", "params:", "Failing row", "a".repeat(100)]
       for (const value of values) expect(log).not.toContain(value)
     }, {
-      args: ["--import", `data:text/javascript,${encodeURIComponent(POLAR)}`],
-      env: { POLAR_ACCESS_TOKEN: "e2e", POLAR_PRODUCT: "e2e" },
+      args: ["--import", `data:text/javascript,${encodeURIComponent(REFUSING)}`],
+      env: { POLAR_ACCESS_TOKEN: "e2e", POLAR_PRODUCT: "e2e", AI_BASE_URL: "https://ai.test/v1" },
     }),
   )
 })

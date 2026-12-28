@@ -17,7 +17,8 @@ export function databaseErrorCode(error: unknown): string | undefined {
 
 /** Where Drizzle, the drivers and Postgres put a query's values: parameters, or whole rows ("Key (email)=(...)"). */
 const VALUE_FIELDS = ["params", "parameters", "args", "detail", "where"]
-const QUOTED = /["'«„“][\s\S]*["'»”“]/
+/** From the first quotation mark to the last. One set for both ends keeps it fast on any text. */
+const QUOTED = /["'«»„“”‚‘’][\s\S]*["'«»„“”‚‘’]/
 
 type Details = { query?: unknown; code?: unknown; statusCode?: unknown; error?: unknown }
 
@@ -74,22 +75,40 @@ export function cleanQueryErrors() {
 }
 
 export function logFailure(what: string, error: unknown) {
-  console.error(what, withoutValues(error))
+  console.error(what, error instanceof Error ? forLog(error) : error)
 }
 
 /** What may be printed as it is, by the name it is logged under: names and kinds of things, never what users sent. */
 const NAMES = new Set(
-  "action connector error errorCodes field hostname limit loc model operation operator path provider providerId reason type".split(" "),
+  "action connector error errorCodes field hostname limit loc model operation operator path provider providerId reason status statusCode type".split(" "),
 )
 
 /** The same shape with every value left out, except single words and numbers under the names above. */
 function namesOnly(value: unknown, name = "", depth = 0): unknown {
-  if (value instanceof Error) return withoutValues(value)
+  if (value instanceof Error) return forLog(value, depth)
   if (value === null || value === undefined || typeof value === "boolean") return value
   if (typeof value !== "object") return NAMES.has(name) && /^[\w.:/-]{1,80}$/.test(String(value)) ? value : "…"
   if (depth > 5) return "…"
   if (Array.isArray(value)) return value.map((item) => namesOnly(item, name, depth + 1))
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, namesOnly(item, key, depth + 1)]))
+}
+
+/**
+ * What to print of an error. Libraries hang more on theirs than the message: a sign-in state, an answer's body. Those
+ * fields may still be needed, so this is a copy. The errors `withoutValues` knows are printed as they are.
+ */
+function forLog(error: Error, depth = 0): Error {
+  withoutValues(error)
+  if ("query" in error || "severity" in error) return error
+  const copy = new Error(error.message)
+  copy.stack = error.stack
+  Object.defineProperty(copy, "name", { value: error.name })
+  if (error.cause instanceof Error && depth < 5) Object.defineProperty(copy, "cause", { value: forLog(error.cause, depth + 1) })
+  for (const [key, value] of Object.entries(error)) {
+    // An error's code says what kind of failure it is.
+    if (!["name", "message", "stack", "cause"].includes(key)) Object.assign(copy, { [key]: namesOnly(value, key === "code" ? "type" : key, depth + 1) })
+  }
+  return copy
 }
 
 /** What a server's error answer (JSON) says went wrong, without what it repeats from the request. */
@@ -101,18 +120,22 @@ export function reasonIn(answer: string): string {
   }
 }
 
-/** Only the start of a text: some hold what a visitor sent, at any length, and the first pattern is slow on long ones. */
+/** Only the start of a text: some hold what a visitor sent, at any length. */
 const cleanText = (text: string) =>
   text
     .slice(0, 2_000)
-    .replace(/[^\s"'<>@]+@[^\s"'<>@]+/g, "…@…")
+    // Of an address only the host, except in Better Auth's links to its own documentation.
+    .replace(/(\b[a-z]+:\/\/)(?!better-auth\.com\/)([^\s"'/?#]+)[^\s"']+/gi, "$1$2/…")
     .replace(/[?#][^\s"']+/g, "?…")
+    .replace(/(?<![^\s"'<>@])[^\s"'<>@]+@[^\s"'<>]+/g, "…@…")
 
 /** Better Auth and its plugins log through this. They pass what they were working on: search values, ids, URLs. */
 export const authLogger = {
   log(level: "debug" | "info" | "warn" | "error", ...parts: unknown[]) {
     const print = level === "error" ? console.error : level === "warn" ? console.warn : console.log
-    const [message, ...rest] = parts.map((part) => (typeof part === "string" ? cleanText(part) : namesOnly(part)))
+    const [first, ...others] = parts
+    const message = typeof first === "string" ? cleanText(first) : namesOnly(first)
+    const rest = others.map((part) => namesOnly(part))
     const label = `${level.toUpperCase()} [Better Auth]:`
     // In one piece, because an error report takes the first text as its note.
     if (typeof message === "string") print(`${label} ${message}`, ...rest)
